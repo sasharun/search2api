@@ -699,6 +699,7 @@ export function buildWebApp(deps: WebDeps) {
       month: deps.month(),
       configPath: deps.configPath,
       engines: await deps.status(),
+      cooldowns: deps.router.cooldowns(),
     }),
   );
 

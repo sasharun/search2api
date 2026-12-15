@@ -69,6 +69,14 @@ export class SearchRouter {
     return state;
   }
 
+  /** Engines currently cooling down after failures (observability; idea from SearchHub/websearch-ring circuit-breaker state). */
+  cooldowns(): { engine: string; retryInMs: number; failures: number }[] {
+    const t = this.now();
+    const out: { engine: string; retryInMs: number; failures: number }[] = [];
+    for (const [engine, h] of this.health) if (h.until > t) out.push({ engine, retryInMs: h.until - t, failures: h.failures });
+    return out.sort((a, b) => a.engine.localeCompare(b.engine));
+  }
+
   private failure(c: Candidate, err: unknown): void {
     // URL-specific target extraction failures should not penalize the whole engine.
     if (err instanceof TargetFetchError) return;
