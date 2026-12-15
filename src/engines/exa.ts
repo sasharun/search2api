@@ -27,6 +27,77 @@ function parseExaMcpSearch(text: string): SearchItem[] {
   return items;
 }
 
+
+// ---- Keyless egress pool (free hosted MCP is rate-limited per IP) ----
+// Observed 2026-12-15 from one IP: ~2-3 req/s sustained; bursts >= 4 req/s get 429 (retry-after 1s);
+// hammering ~10 req/s triggers a block until 00:00 UTC. So: per-egress gap + cooldown on 429.
+const KEYLESS_GAP_MS = Number(process.env.S2A_EXA_KEYLESS_GAP_MS ?? 500);
+interface EgressState { nextAt: number; cooledUntil: number; inFlight: number; lastPick: number; streak: number }
+const egressState = new Map<string, EgressState>();
+let egressSeq = 0;
+
+function keylessEgresses(ctx: EngineContext): (string | undefined)[] {
+  const raw = ctx.extra?.keylessProxies?.trim();
+  if (!raw) return [ctx.extra?.proxyUrl || undefined];
+  const list = raw.split(/[\s,]+/).map((x) => x.trim()).filter(Boolean)
+    .map((x) => (x.toLowerCase() === "direct" ? undefined : x));
+  return list.length ? [...new Set(list)] : [ctx.extra?.proxyUrl || undefined];
+}
+
+function egressOf(id: string): EgressState {
+  let st = egressState.get(id);
+  if (!st) { st = { nextAt: 0, cooledUntil: 0, inFlight: 0, lastPick: 0, streak: 0 }; egressState.set(id, st); }
+  return st;
+}
+
+function is429(err: unknown): boolean {
+  const e = err as any;
+  return e?.status === 429 || /\b429\b|rate limit/i.test(String(e?.message ?? ""));
+}
+
+// Same 429 body for the 1-second limit and the until-00:00-UTC block, so back off by streak.
+const COOL_STEPS_MS = [3_000, 30_000, 5 * 60_000, 30 * 60_000];
+
+export function getExaKeylessStatus(ctx: EngineContext): { egress: string; cooledForSec: number; inFlight: number }[] {
+  const now = Date.now();
+  return keylessEgresses(ctx).map((p) => {
+    const st = egressOf(p ?? "direct");
+    return { egress: p ?? "direct", cooledForSec: Math.max(0, Math.ceil((st.cooledUntil - now) / 1000)), inFlight: st.inFlight };
+  });
+}
+
+async function withKeylessPool<T>(ctx: EngineContext, fn: (c: EngineContext) => Promise<T>): Promise<T> {
+  const now = Date.now();
+  const all = keylessEgresses(ctx).map((p) => ({ p, id: p ?? "direct", st: egressOf(p ?? "direct") }));
+  const usable = all.filter((x) => x.st.cooledUntil <= now)
+    .sort((a, b) => Math.max(0, a.st.nextAt - now) - Math.max(0, b.st.nextAt - now) || a.st.inFlight - b.st.inFlight || a.st.lastPick - b.st.lastPick);
+  if (!usable.length) {
+    const soonest = Math.min(...all.map((x) => x.st.cooledUntil));
+    throw new HttpError(429, `全部 ${all.length} 个免 Key 出口限流中（最早 ${Math.ceil((soonest - now) / 1000)}s 后恢复）`, EXA_MCP_URL);
+  }
+  const errors: string[] = [];
+  for (const x of usable) {
+    const wait = Math.max(0, x.st.nextAt - Date.now());
+    x.st.nextAt = Math.max(Date.now(), x.st.nextAt) + KEYLESS_GAP_MS;
+    x.st.lastPick = ++egressSeq;
+    x.st.inFlight++;
+    try {
+      if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 3_000)));
+      const out = await fn({ ...ctx, extra: { ...(ctx.extra ?? {}), proxyUrl: x.p ?? "" } });
+      x.st.streak = 0;
+      return out;
+    } catch (err) {
+      if (!is429(err)) throw err;
+      x.st.cooledUntil = Date.now() + COOL_STEPS_MS[Math.min(x.st.streak, COOL_STEPS_MS.length - 1)];
+      x.st.streak++;
+      errors.push(`${x.id}: 429`);
+    } finally {
+      x.st.inFlight--;
+    }
+  }
+  throw new HttpError(429, `免 Key 出口全部限流 (${errors.join(", ")})`, EXA_MCP_URL);
+}
+
 async function directSearch(input: SearchInput, ctx: EngineContext): Promise<SearchOutcome> {
   const j = await runWithKeyEntries(
     "exa",
@@ -82,7 +153,7 @@ async function directFetch(input: FetchInput, ctx: EngineContext): Promise<strin
 
 async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOutcome> {
   if (!resolveActiveEntries("exa", ctx).length) {
-    const text = await withHostedMcp(EXA_MCP_URL, ctx, 15_000, async (client, signal) => {
+    const text = await withKeylessPool(ctx, (kctx) => withHostedMcp(EXA_MCP_URL, kctx, 15_000, async (client, signal) => {
       const res: any = await client.callTool(
         { name: "web_search_exa", arguments: { query: input.query, numResults: cap(input.numResults) ?? 5 } },
         undefined,
@@ -90,7 +161,7 @@ async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOut
       );
       if (res?.isError) throw new Error(`exa-mcp: ${mcpText(res).slice(0, 200)}`);
       return mcpText(res);
-    });
+    }));
     const items = parseExaMcpSearch(text);
     if (items.length === 0) throw new Error("exa-mcp: 未返回结果");
     return { items };
@@ -100,7 +171,7 @@ async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOut
 
 async function fetchUrl(input: FetchInput, ctx: EngineContext): Promise<string> {
   if (!resolveActiveEntries("exa", ctx).length) {
-    const text = await withHostedMcp(EXA_MCP_URL, ctx, 30_000, async (client, signal) => {
+    const text = await withKeylessPool(ctx, (kctx) => withHostedMcp(EXA_MCP_URL, kctx, 30_000, async (client, signal) => {
       const res: any = await client.callTool(
         { name: "web_fetch_exa", arguments: { urls: [input.url], maxCharacters: 50_000 } },
         undefined,
@@ -108,7 +179,7 @@ async function fetchUrl(input: FetchInput, ctx: EngineContext): Promise<string> 
       );
       if (res?.isError) throw new Error(`exa-mcp: ${mcpText(res).slice(0, 200)}`);
       return mcpText(res);
-    });
+    }));
     if (!text.trim()) throw new TargetFetchError("exa-mcp: 未提取到正文内容");
     return text;
   }
@@ -145,7 +216,10 @@ export const EXA: EngineAdapter = {
     monthlyFree: 0,
     quota: { period: "month", unit: "requests", estimated: true },
     quotaEndpoint: false,
-    extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选，免 Key 吃 429 时挂代理)" }],
+    extraFields: [
+      { key: "proxyUrl", label: "默认出口代理 (可选，免 Key 吃 429 时挂代理)" },
+      { key: "keylessProxies", label: "免 Key 出口池 (逗号分隔，direct=直连；每个出口单独限流)" },
+    ],
     notes: "不填 Key 时自动走 Exa 免 Key MCP 入口；填入 Key 走官方直连 API。可单独挂出口代理。",
     defaultEnabled: true,
   },
