@@ -32,7 +32,11 @@ function parseExaMcpSearch(text: string): SearchItem[] {
 // Observed 2026-12-15 from one IP: ~2-3 req/s sustained; bursts >= 4 req/s get 429 (retry-after 1s);
 // hammering ~10 req/s triggers a block until 00:00 UTC. So: per-egress gap + cooldown on 429.
 const KEYLESS_GAP_MS = Number(process.env.S2A_EXA_KEYLESS_GAP_MS ?? 500);
-interface EgressState { nextAt: number; cooledUntil: number; inFlight: number; lastPick: number; streak: number }
+// Measured 2026-12-15: 200 successful calls per IP per UTC day, then 429 until 00:00 UTC.
+const KEYLESS_DAILY_CAP = Number(process.env.S2A_EXA_KEYLESS_DAILY_CAP ?? 200);
+const utcDay = () => new Date().toISOString().slice(0, 10);
+const nextUtcMidnight = () => { const d = new Date(); d.setUTCHours(24, 0, 0, 0); return d.getTime(); };
+interface EgressState { nextAt: number; cooledUntil: number; inFlight: number; lastPick: number; streak: number; day: string; used: number }
 const egressState = new Map<string, EgressState>();
 let egressSeq = 0;
 
@@ -46,7 +50,8 @@ function keylessEgresses(ctx: EngineContext): (string | undefined)[] {
 
 function egressOf(id: string): EgressState {
   let st = egressState.get(id);
-  if (!st) { st = { nextAt: 0, cooledUntil: 0, inFlight: 0, lastPick: 0, streak: 0 }; egressState.set(id, st); }
+  if (!st) { st = { nextAt: 0, cooledUntil: 0, inFlight: 0, lastPick: 0, streak: 0, day: utcDay(), used: 0 }; egressState.set(id, st); }
+  if (st.day !== utcDay()) { st.day = utcDay(); st.used = 0; st.streak = 0; st.cooledUntil = 0; }
   return st;
 }
 
@@ -58,11 +63,11 @@ function is429(err: unknown): boolean {
 // Same 429 body for the 1-second limit and the until-00:00-UTC block, so back off by streak.
 const COOL_STEPS_MS = [3_000, 30_000, 5 * 60_000, 30 * 60_000];
 
-export function getExaKeylessStatus(ctx: EngineContext): { egress: string; cooledForSec: number; inFlight: number }[] {
+export function getExaKeylessStatus(ctx: EngineContext): { egress: string; cooledForSec: number; inFlight: number; usedToday: number }[] {
   const now = Date.now();
   return keylessEgresses(ctx).map((p) => {
     const st = egressOf(p ?? "direct");
-    return { egress: p ?? "direct", cooledForSec: Math.max(0, Math.ceil((st.cooledUntil - now) / 1000)), inFlight: st.inFlight };
+    return { egress: p ?? "direct", cooledForSec: Math.max(0, Math.ceil((st.cooledUntil - now) / 1000)), inFlight: st.inFlight, usedToday: st.used };
   });
 }
 
@@ -85,10 +90,11 @@ async function withKeylessPool<T>(ctx: EngineContext, fn: (c: EngineContext) => 
       if (wait > 0) await new Promise((r) => setTimeout(r, Math.min(wait, 3_000)));
       const out = await fn({ ...ctx, extra: { ...(ctx.extra ?? {}), proxyUrl: x.p ?? "" } });
       x.st.streak = 0;
+      if (++x.st.used >= KEYLESS_DAILY_CAP) x.st.cooledUntil = nextUtcMidnight();
       return out;
     } catch (err) {
       if (!is429(err)) throw err;
-      x.st.cooledUntil = Date.now() + COOL_STEPS_MS[Math.min(x.st.streak, COOL_STEPS_MS.length - 1)];
+      x.st.cooledUntil = Math.min(nextUtcMidnight(), Date.now() + COOL_STEPS_MS[Math.min(x.st.streak, COOL_STEPS_MS.length - 1)]);
       x.st.streak++;
       errors.push(`${x.id}: 429`);
     } finally {
