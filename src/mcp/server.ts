@@ -102,6 +102,40 @@ export function buildMcpServer(deps: McpDeps): McpServer {
   );
 
   server.registerTool(
+    "google_serp",
+    {
+      title: "Google SERP",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description:
+        "Get raw Google organic search rankings (position, title, URL, snippet) for one keyword in a chosen country and language, rotating across SERP providers (Serper, SerpApi, Apify, Jina) with failover. Use it for SEO rank checks and competitor research, where the exact Google order matters; use search_web for general research, because it is faster and returns better content snippets. SERP providers can take 10 to 90 seconds. The result names the provider that answered and every failed attempt; if every provider fails, the tool returns an error listing each provider's reason.",
+      inputSchema: {
+        query: z.string().min(1).describe("Keyword exactly as a user would type it into Google"),
+        gl: z.string().min(2).max(5).optional().describe("Google country code, e.g. us, gb, de, cn. Default us."),
+        hl: z.string().min(2).max(8).optional().describe("Google interface language, e.g. en, de, zh-cn. Default en."),
+        num: z.number().int().min(1).max(100).optional().describe("Number of organic results wanted (1-100). Default 10."),
+        page: z.number().int().min(1).max(10).optional().describe("Result page, starting at 1. Default 1."),
+        engine: z.string().optional().describe("Preferred SERP engine id from get_engine_status; only moves it to the front, failover stays active."),
+      },
+    },
+    async ({ query, gl, hl, num, page, engine }, extra) => {
+      const country = (gl ?? "us").toLowerCase();
+      const lang = (hl ?? "en").toLowerCase();
+      const r = await withRouterDiagnostics(deps.router.serp({ query, gl: country, hl: lang, num: num ?? 10, page: page ?? 1 }, { preferEngine: engine, signal: deps.requestSignal ? AbortSignal.any([extra.signal, deps.requestSignal]) : extra.signal }));
+      const lines = r.organic.map((it) => {
+        const snip = it.snippet ? `\n   ${it.snippet.replace(/\s+/g, " ").slice(0, 300)}` : "";
+        return `${it.position}. ${it.title}\n   ${it.url}${it.date ? `\n   Date: ${it.date}` : ""}${snip}`;
+      });
+      const failover = r.attempts.filter((a) => !a.ok).map((a) => `${a.engine}: ${a.error}`);
+      const head = [`Google SERP "${query}" [${country}/${lang}] via ${r.engine} (${r.organic.length} organic results${r.totalResults ? `, about ${r.totalResults} total` : ""})`];
+      if (failover.length) head.push(`Failover after: ${failover.join("; ")}`);
+      return {
+        structuredContent: { engine: r.engine, query, gl: country, hl: lang, organic: r.organic },
+        content: [{ type: "text", text: [...head, lines.join("\n") || "No organic results."].join("\n\n") }],
+      };
+    },
+  );
+
+  server.registerTool(
     "get_engine_status",
     {
       title: "Engine Status",

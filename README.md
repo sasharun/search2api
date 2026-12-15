@@ -154,7 +154,7 @@ opencode mcp add search2api --global --url http://127.0.0.1:6277/mcp --header "A
 
 也可以走 stdio：让客户端执行 `node /path/to/search2api/dist/index.js`（不带参数）。
 
-提供的工具：`search_web` · `fetch_url` · `get_engine_status` · `update_engine_config` · `open_dashboard`。
+提供的工具：`search_web` · `fetch_url` · `google_serp` · `get_engine_status` · `update_engine_config` · `open_dashboard`。
 
 ### Python CLI
 
