@@ -128,17 +128,23 @@ export interface Attempt {
 
 export interface SearchResponse extends SearchOutcome {
   engine: string;
+  /** True when this caller joined an identical request already in flight (no extra upstream call). */
+  coalesced?: boolean;
   attempts: Attempt[];
 }
 
 export interface FetchResponse {
   engine: string;
+  /** True when this caller joined an identical request already in flight (no extra upstream call). */
+  coalesced?: boolean;
   markdown: string;
   attempts: Attempt[];
 }
 
 export interface SerpResponse extends SerpOutcome {
   engine: string;
+  /** True when this caller joined an identical request already in flight (no extra upstream call). */
+  coalesced?: boolean;
   attempts: Attempt[];
 }
 

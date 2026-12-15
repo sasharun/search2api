@@ -47,9 +47,14 @@ export function hasAvailableCredentials(adapter: EngineAdapter, e: EngineConfig,
   return true;
 }
 
+/** Identical concurrent requests share one upstream call (env S2A_COALESCE=0 turns it off). */
+interface Inflight { promise: Promise<ExecResult>; waiters: number; controller: AbortController; }
+type ExecResult = { value: SearchOutcome | SerpOutcome | string; engine: string; attempts: Attempt[] };
+
 export class SearchRouter {
   private rr = new Map<string, number>();
   private health = new Map<string, Health>();
+  private inflight = new Map<string, Inflight>();
   constructor(private readonly opts: {
     getConfig(): PolyConfig; usage: UsageStore; adapters: EngineAdapter[];
     history?: { record(entry: HistoryRecord): void }; now?: () => number;
@@ -163,7 +168,52 @@ export class SearchRouter {
     catch { console.error('[search2api] Failed to save usage.'); }
   }
 
-  private async execute(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<{ value: SearchOutcome | SerpOutcome | string; engine: string; attempts: Attempt[] }> {
+  /**
+   * Request coalescing (singleflight), borrowed from websearch-ring: while an identical
+   * search/fetch/SERP is already running, later callers wait for that call instead of
+   * spending a second upstream request. Each caller keeps its own cancellation; the
+   * shared call is only aborted once every waiter has gone. Diagnostics (onlyEngine /
+   * onlyKeyId) are never shared.
+   */
+  private async executeShared(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult & { coalesced?: boolean }> {
+    if (opts.onlyEngine || opts.onlyKeyId || process.env.S2A_COALESCE === '0') return this.execute(kind, input, opts);
+    opts.signal?.throwIfAborted();
+    const key = JSON.stringify([kind, input, opts.preferEngine ?? null]);
+    let entry = this.inflight.get(key);
+    const joined = Boolean(entry);
+    if (!entry) {
+      const controller = new AbortController();
+      const created: Inflight = { controller, waiters: 0, promise: undefined as unknown as Promise<ExecResult> };
+      created.promise = this.execute(kind, input, { ...opts, signal: controller.signal })
+        .finally(() => { if (this.inflight.get(key) === created) this.inflight.delete(key); });
+      created.promise.catch(() => {});
+      this.inflight.set(key, created);
+      entry = created;
+    }
+    const shared = entry;
+    shared.waiters++;
+    let left = false;
+    const leave = () => {
+      if (left) return; left = true;
+      shared.waiters--;
+      if (shared.waiters <= 0 && opts.signal?.aborted) shared.controller.abort(opts.signal.reason);
+    };
+    try {
+      const res = await abortable(shared.promise, opts.signal);
+      return joined ? { ...res, attempts: res.attempts.map(a => ({ ...a })), coalesced: true } : res;
+    } catch (err) {
+      if (err instanceof RouterError || !opts.signal?.aborted) throw err;
+      // This caller cancelled: keep the router's error shape. If it was the last waiter,
+      // the shared call is now aborted too and reports its own attempts.
+      leave();
+      if (shared.waiters <= 0) {
+        try { await shared.promise; } catch (inner) { if (inner instanceof RouterError) throw inner; }
+      }
+      throw new RouterError('请求已取消', [], 'TIMEOUT');
+    } finally { leave(); }
+  }
+
+  private async execute(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult> {
     const start = Date.now();
     const cfg = this.opts.getConfig();
     const timeoutSec =
@@ -266,8 +316,8 @@ export class SearchRouter {
     }
     const configured = this.opts.getConfig().settings.defaultNumResults;
     const numResults = input.numResults ?? (configured === null ? undefined : configured ?? 5);
-    const { value, engine, attempts } = await this.execute('search', { ...input, numResults }, opts);
-    return { ...(value as SearchOutcome), engine, attempts };
+    const { value, engine, attempts, coalesced } = await this.executeShared('search', { ...input, numResults }, opts);
+    return { ...(value as SearchOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
   }
 
   async fetchUrl(input: FetchInput, opts: RouterOptions = {}): Promise<FetchResponse> {
@@ -280,14 +330,14 @@ export class SearchRouter {
     if (!['http:', 'https:'].includes(parsed.protocol)) {
       throw new RouterError(`仅支持 http:// 或 https:// 网址，收到: ${parsed.protocol}`, [], 'INVALID_INPUT');
     }
-    const { value, engine, attempts } = await this.execute('fetch', input, opts);
-    return { markdown: value as string, engine, attempts };
+    const { value, engine, attempts, coalesced } = await this.executeShared('fetch', { url: input.url }, opts);
+    return { markdown: value as string, engine, attempts, ...(coalesced ? { coalesced } : {}) };
   }
 
   async serp(input: SerpInput, opts: RouterOptions = {}): Promise<SerpResponse> {
     const query = (input.query || '').trim();
     if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
-    const { value, engine, attempts } = await this.execute('serp', { ...input, query }, opts);
-    return { ...(value as SerpOutcome), engine, attempts };
+    const { value, engine, attempts, coalesced } = await this.executeShared('serp', { ...input, query }, opts);
+    return { ...(value as SerpOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
   }
 }
