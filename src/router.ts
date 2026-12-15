@@ -55,6 +55,7 @@ export class SearchRouter {
   private rr = new Map<string, number>();
   private health = new Map<string, Health>();
   private inflight = new Map<string, Inflight>();
+  private searchCache = new Map<string, { at: number; res: ExecResult }>();
   constructor(private readonly opts: {
     getConfig(): PolyConfig; usage: UsageStore; adapters: EngineAdapter[];
     history?: { record(entry: HistoryRecord): void }; now?: () => number;
@@ -183,10 +184,21 @@ export class SearchRouter {
    * shared call is only aborted once every waiter has gone. Diagnostics (onlyEngine /
    * onlyKeyId) are never shared.
    */
-  private async executeShared(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult & { coalesced?: boolean }> {
+  private async executeShared(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult & { coalesced?: boolean; cached?: boolean }> {
     if (opts.onlyEngine || opts.onlyKeyId || process.env.S2A_COALESCE === '0') return this.execute(kind, input, opts);
     opts.signal?.throwIfAborted();
     const key = JSON.stringify([kind, input, opts.preferEngine ?? null]);
+    // Opt-in short TTL cache for search only (env S2A_SEARCH_CACHE_TTL seconds, default off;
+    // borrowed from searxng-gateway's LRU cache). SERP/fetch stay live.
+    const ttlMs = kind === 'search' ? Math.max(0, Number(process.env.S2A_SEARCH_CACHE_TTL) || 0) * 1000 : 0;
+    if (ttlMs > 0) {
+      const hit = this.searchCache.get(key);
+      if (hit && this.now() - hit.at < ttlMs) {
+        this.searchCache.delete(key); this.searchCache.set(key, hit); // LRU touch
+        return { ...hit.res, attempts: hit.res.attempts.map(a => ({ ...a })), cached: true } as ExecResult & { cached?: boolean; coalesced?: boolean };
+      }
+      this.searchCache.delete(key);
+    }
     let entry = this.inflight.get(key);
     const joined = Boolean(entry);
     if (!entry) {
@@ -208,6 +220,10 @@ export class SearchRouter {
     };
     try {
       const res = await abortable(shared.promise, opts.signal);
+      if (ttlMs > 0) {
+        this.searchCache.set(key, { at: this.now(), res });
+        while (this.searchCache.size > 200) this.searchCache.delete(this.searchCache.keys().next().value as string);
+      }
       return joined ? { ...res, attempts: res.attempts.map(a => ({ ...a })), coalesced: true } : res;
     } catch (err) {
       if (err instanceof RouterError || !opts.signal?.aborted) throw err;
@@ -324,8 +340,8 @@ export class SearchRouter {
     }
     const configured = this.opts.getConfig().settings.defaultNumResults;
     const numResults = input.numResults ?? (configured === null ? undefined : configured ?? 5);
-    const { value, engine, attempts, coalesced } = await this.executeShared('search', { ...input, numResults }, opts);
-    return { ...(value as SearchOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+    const { value, engine, attempts, coalesced, cached } = await this.executeShared('search', { ...input, numResults }, opts);
+    return { ...(value as SearchOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}), ...(cached ? { cached } : {}) };
   }
 
   async fetchUrl(input: FetchInput, opts: RouterOptions = {}): Promise<FetchResponse> {

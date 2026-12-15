@@ -130,6 +130,8 @@ export interface SearchResponse extends SearchOutcome {
   engine: string;
   /** True when this caller joined an identical request already in flight (no extra upstream call). */
   coalesced?: boolean;
+  /** True when served from the opt-in search TTL cache (S2A_SEARCH_CACHE_TTL). */
+  cached?: boolean;
   attempts: Attempt[];
 }
 
