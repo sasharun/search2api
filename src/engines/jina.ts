@@ -9,6 +9,7 @@ async function fetchJinaSearchPage(
   gl: string | undefined,
   hl: string | undefined,
   ctx: EngineContext,
+  opts: { num?: number; provider?: "google" | "bing" } = {},
 ): Promise<{ title: string; url: string; snippet?: string }[]> {
   if (!resolveActiveEntries("jina", ctx).length) throw new NeedsKeyError("jina", SIGNUP);
   const u = new URL("https://s.jina.ai/");
@@ -16,6 +17,9 @@ async function fetchJinaSearchPage(
   if (page > 1) u.searchParams.set("page", String(page));
   if (gl) u.searchParams.set("gl", gl);
   if (hl) u.searchParams.set("hl", hl);
+  // s.jina.ai accepts num 0..20 (openapi.json); without it Jina returns its own default count.
+  if (opts.num) u.searchParams.set("num", String(Math.min(Math.max(Math.round(opts.num), 1), 20)));
+  if (opts.provider) u.searchParams.set("provider", opts.provider);
 
   const data = await runWithKeyEntries(
     "jina",
@@ -54,7 +58,7 @@ async function fetchJinaSearchPage(
 
 async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOutcome> {
   const limit = cap(input.numResults, 8, 20);
-  const items = (await fetchJinaSearchPage(input.query, 1, undefined, undefined, ctx)).slice(0, limit);
+  const items = (await fetchJinaSearchPage(input.query, 1, undefined, undefined, ctx, { num: limit })).slice(0, limit);
   if (!items.length) throw new Error("jina: 未返回搜索结果");
   return { items };
 }
@@ -109,7 +113,7 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
     num,
     startPage,
     async (page) => {
-      const items = await fetchJinaSearchPage(input.query, page, input.gl, input.hl, ctx);
+      const items = await fetchJinaSearchPage(input.query, page, input.gl, input.hl, ctx, { num: 10, provider: "google" });
       return {
         organic: items.map((it, idx) => ({ position: idx + 1, title: it.title, url: it.url, snippet: it.snippet })),
         totalResults: null,
