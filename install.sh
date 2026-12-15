@@ -48,7 +48,7 @@ have curl || { echo "需要 curl" >&2; exit 1; }
 # 1. client config (0600)
 mkdir -p "$HOME/.config"
 ( umask 077
-  { echo "SEARCH2API_URL=$URL"; [ -n "$TOKEN" ] && echo "SEARCH2API_TOKEN=$TOKEN"; } > "$HOME/.config/search2api.env" )
+  { echo "SEARCH2API_URL=$URL"; if [ -n "$TOKEN" ]; then echo "SEARCH2API_TOKEN=$TOKEN"; fi; } > "$HOME/.config/search2api.env" )
 chmod 600 "$HOME/.config/search2api.env"
 ok "已写入 ~/.config/search2api.env"
 
@@ -99,7 +99,7 @@ if [ "$DO_MCP" = 1 ]; then
       echo ""
       echo "[mcp_servers.search2api]"
       echo "url = \"$MCP_URL\""
-      [ -n "$TOKEN" ] && echo "http_headers = { \"Authorization\" = \"Bearer $TOKEN\" }"
+      if [ -n "$TOKEN" ]; then echo "http_headers = { \"Authorization\" = \"Bearer $TOKEN\" }"; fi
     } >> "$CFG"
     chmod 600 "$CFG"
     ok "Codex 已写入 ~/.codex/config.toml"

@@ -50,7 +50,8 @@ def call_hub(path, payload, timeout=None):
             timeout = max(5.0, float(cfg.get("TIMEOUT", "65")))
         except ValueError:
             timeout = 65.0
-    headers = {"Content-Type": "application/json", "Accept": "application/json"}
+    # Explicit UA: Cloudflare Browser Integrity Check rejects the default Python-urllib UA (error 1010)
+    headers = {"Content-Type": "application/json", "Accept": "application/json", "User-Agent": "search2api-client/0.1 (+https://github.com/sasharun/search2api)"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
