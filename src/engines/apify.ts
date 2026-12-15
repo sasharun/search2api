@@ -33,45 +33,17 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
   const num = cap(input.num, 10, 100);
   const gl = (input.gl || "us").toLowerCase();
   const hl = (input.hl || "en").toLowerCase();
-  const useDefaultLocale = gl === "us" && hl === "en";
 
   return runWithKeyEntries(
     "apify",
     ctx,
     { retryStatuses: [401, 402, 403, 429] },
     async (slot) => {
-      // Fast path (~10-20s): Apify Standby RAG Web Browser when num <= 10 and default us/en locale.
-      if (useDefaultLocale && num <= 10) {
-        try {
-          const rows = await callStandbyRag(input.query, Math.min(num, 8), slot.key!, ctx.signal, slot.proxyUrl);
-          const organic: SerpOrganicItem[] = [];
-          for (let i = 0; i < rows.length; i++) {
-            const r = rows[i];
-            const sr = r?.searchResult ?? {};
-            const meta = r?.metadata ?? {};
-            const url = String(sr.url || meta.url || r?.crawl?.loadedUrl || "").trim();
-            if (!url) continue;
-            organic.push({
-              position: typeof sr.rank === "number" ? sr.rank : organic.length + 1,
-              title: String(sr.title || meta.title || url),
-              url,
-              snippet: typeof sr.description === "string" && sr.description.trim()
-                ? sr.description.trim()
-                : typeof meta.description === "string" && meta.description.trim()
-                  ? meta.description.trim()
-                  : undefined,
-            });
-          }
-          if (organic.length > 0) {
-            return { organic: organic.slice(0, num), totalResults: null, pagesFetched: 1 };
-          }
-        } catch (err) {
-          if (err instanceof HttpError && [401, 402, 403, 429].includes(err.status)) throw err;
-        }
-      }
-
+      // SERP always uses Google Search Scraper (pay-per-event, ~$0.0045/page on Free plan).
+      // The Standby RAG Web Browser crawls every result page, costs far more per call,
+      // and does not return true Google positions, so it is no longer used for SERP.
       // Full Google Search Scraper actor: natively paginates up to 10 pages (~100 results) in one run.
-      const maxPagesPerQuery = Math.min(10, Math.max(1, Math.ceil(num / 9)));
+      const maxPagesPerQuery = Math.min(10, Math.max(1, Math.ceil(num / 10)));
       const actorTimeout = Math.min(180, 75 + maxPagesPerQuery * 10);
       const items = await httpJson<any[]>(
         `${baseUrl(slot.baseUrl)}/acts/apify~google-search-scraper/run-sync-get-dataset-items?timeout=${actorTimeout}`,
@@ -216,7 +188,7 @@ export const APIFY: EngineAdapter = {
     quota: { period: "month", unit: "credits", estimated: true, costs: { serp: 1, search: 1, fetch: 1 } },
     quotaEndpoint: false,
     extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选)" }],
-    notes: "默认优先走 Apify 常驻 Standby 极速通道 (~10s)，指定非美区 gl/hl 时自动走 Google Search Scraper Actor，支持实时查美元余额。",
+    notes: "SERP 走 Google Search Scraper Actor（按页计费，每 10 条约 $0.0045，真实 Google 排名）；search/fetch 走 RAG Web Browser（会抓整页，较贵）。支持实时查美元余额。",
     defaultEnabled: false,
   },
   serp,
