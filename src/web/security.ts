@@ -1,7 +1,7 @@
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { Hono, Context } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
-import { getCookie, setCookie } from 'hono/cookie';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 export interface SecurityOptions {
     token: string;
     origin: string;
@@ -9,7 +9,8 @@ export interface SecurityOptions {
     dashboardEnabled?: boolean;
 }
 const COOKIE = 'sr_session';
-const SESSION_MS = 8 * 60 * 60 * 1000;
+const SESSION_MS = 12 * 60 * 60 * 1000; // without "remember me": browser-session cookie, 12h hard cap
+const REMEMBER_MS = 30 * 24 * 60 * 60 * 1000; // "remember me": 30 days, renewed while in use
 const publicFiles = new Set(['/app.js', '/i18n.js', '/style.css', '/research-data.json']);
 function equal(a: string, b: string): boolean {
     const left = Buffer.from(a), right = Buffer.from(b);
@@ -19,18 +20,28 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
     const origins = [...new Set([options.origin, ...(options.additionalOrigins ?? [])].map(o => new URL(o).origin))];
     const allowedHosts = origins.map(o => new URL(o).host);
     const tickets = new Map<string, number>();
-    const sessions = new Map<string, number>();
+    // Stateless signed sessions: survive restarts; rotating the server token invalidates every session.
+    const sessionKey = createHmac('sha256', 'search2api-session-v1').update(options.token || randomBytes(32)).digest();
+    const sign = (payload: string) => createHmac('sha256', sessionKey).update(payload).digest('base64url');
+    const readSession = (value: string | undefined): { exp: number; remember: boolean } | null => {
+        const parts = (value ?? '').split('.');
+        if (parts.length !== 4) return null;
+        const [exp, remember, nonce, mac] = parts;
+        if (!equal(mac, sign(`${exp}.${remember}.${nonce}`))) return null;
+        const expiry = Number(exp);
+        return Number.isFinite(expiry) && expiry > Date.now() ? { exp: expiry, remember: remember === '1' } : null;
+    };
+    const issue = (c: Context, remember: boolean) => {
+        const exp = Date.now() + (remember ? REMEMBER_MS : SESSION_MS);
+        const payload = `${exp}.${remember ? 1 : 0}.${randomBytes(12).toString('base64url')}`;
+        setCookie(c, COOKIE, `${payload}.${sign(payload)}`, { httpOnly: true, sameSite: 'Strict', secure: new URL(options.origin).protocol === 'https:', path: '/', ...(remember ? { maxAge: REMEMBER_MS / 1000 } : {}) });
+    };
     const failures: number[] = [];
     const prune = (map: Map<string, number>) => { for (const [key, expiry] of map)
         if (expiry <= Date.now())
             map.delete(key); };
-    const session = (c: Context) => {
-        prune(sessions);
-        if (sessions.size >= 100)
-            sessions.delete(sessions.keys().next().value!);
-        const id = randomBytes(32).toString('base64url');
-        sessions.set(id, Date.now() + SESSION_MS);
-        setCookie(c, COOKIE, id, { httpOnly: true, sameSite: 'Strict', secure: new URL(options.origin).protocol === 'https:', path: '/', maxAge: SESSION_MS / 1000 });
+    const session = (c: Context, remember = false) => {
+        issue(c, remember);
         return c.redirect('/', 303);
     };
     app.use('*', async (c, next) => {
@@ -58,9 +69,12 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
             return next();
         if (options.token) {
             const bearer = c.req.header('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1] ?? '';
-            prune(sessions);
             // MCP remains bearer-only; browser sessions authorize dashboard APIs.
-            const validSession = pathname !== '/mcp' && sessions.has(getCookie(c, COOKIE) ?? '');
+            const sess = pathname !== '/mcp' ? readSession(getCookie(c, COOKIE)) : null;
+            const validSession = !!sess;
+            // sliding renewal for "remember me": refresh once less than half of the 30 days is left
+            if (sess?.remember && sess.exp - Date.now() < REMEMBER_MS / 2)
+                issue(c, true);
             if (!equal(bearer, options.token) && !validSession) {
                 if (pathname === '/')
                     return c.redirect('/login', 303);
@@ -85,7 +99,11 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
                 return c.text('登录链接已过期或已被使用', 401);
             return session(c);
         }
-        return c.html('<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>search2api 登录</title><body style="font-family:system-ui,sans-serif;background:#0a0c12;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0"><main style="background:#131722;padding:28px 32px;border-radius:14px;border:1px solid #262c3d;max-width:380px;width:90%"><h1 style="margin:0 0 8px;font-size:20px">search<span style="color:#10b981">2</span>api</h1><p style="margin:0 0 16px;color:#9ca3af;font-size:14px">请输入已配置的 Server Token 登录管理后台。</p><form method="post" action="/login" style="display:flex;gap:8px"><input type="password" name="token" placeholder="Server Token" required autocomplete="current-password" maxlength="4096" style="flex:1;padding:10px 12px;border-radius:8px;border:1px solid #2d3548;background:#0a0c12;color:#fff"><button style="padding:10px 16px;border-radius:8px;border:0;background:#6366f1;color:#fff;cursor:pointer">登录</button></form></main></body></html>');
+        return c.html('<!doctype html><html lang="zh"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>search2api 登录</title><body style="font-family:system-ui,sans-serif;background:#0a0c12;color:#e5e7eb;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0"><main style="background:#131722;padding:28px 32px;border-radius:14px;border:1px solid #262c3d;max-width:380px;width:90%"><h1 style="margin:0 0 8px;font-size:20px">search<span style="color:#10b981">2</span>api</h1><p style="margin:0 0 16px;color:#9ca3af;font-size:14px">请输入已配置的 Server Token 登录管理后台。</p><form method="post" action="/login" style="display:flex;flex-wrap:wrap;gap:8px"><input type="password" name="token" placeholder="Server Token" required autocomplete="current-password" maxlength="4096" style="flex:1;padding:10px 12px;border-radius:8px;border:1px solid #2d3548;background:#0a0c12;color:#fff"><button style="padding:10px 16px;border-radius:8px;border:0;background:#6366f1;color:#fff;cursor:pointer">登录</button><label style="flex-basis:100%;display:flex;align-items:center;gap:6px;color:#9ca3af;font-size:13px;cursor:pointer"><input type="checkbox" name="remember" value="1" checked> 30 天内保持登录</label></form></main></body></html>');
+    });
+    app.get('/logout', c => {
+        deleteCookie(c, COOKIE, { path: '/' });
+        return c.redirect('/login', 303);
     });
     app.post('/login', async (c) => {
         if (!options.token)
@@ -101,9 +119,9 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
         const body = await c.req.parseBody();
         if (typeof body.token !== 'string' || !equal(body.token, options.token)) {
             failures.push(Date.now());
-            return c.text('Token falsch', 401);
+            return c.text('Token 错误', 401);
         }
-        return session(c);
+        return session(c, body.remember === '1');
     });
     return {
         allowedHosts, allowedOrigins: origins,
