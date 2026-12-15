@@ -312,7 +312,7 @@ function renderOverview() {
     if (sum) balanceItems.push(`${e.label}: ${sum}`);
   }
 
-  const featured = ["keenable", "exa", "tavily", "jina", "serper", "apify", "parallel", "firecrawl", "serpapi"];
+  const featured = ["keenable", "epochal", "octen", "exa", "tavily", "jina", "serper", "apify", "parallel", "firecrawl", "serpapi"];
   const platformCards = state.status
     .filter((e) => e.enabled || e.keyCount > 0 || featured.includes(e.id))
     .map((e) => {
@@ -543,7 +543,7 @@ function renderRouting() {
 /* ---------- 页面 3：密钥池（sub2api / CPA 风格账号表） ---------- */
 
 function renderKeys() {
-  const priorityIds = ["keenable", "tavily", "jina", "exa", "serper", "apify", "parallel", "firecrawl", "serpapi"];
+  const priorityIds = ["keenable", "epochal", "octen", "tavily", "jina", "exa", "serper", "apify", "parallel", "firecrawl", "serpapi"];
   const orderedIds = [...priorityIds, ...state.status.map((e) => e.id).filter((id) => !priorityIds.includes(id))];
   const platforms = orderedIds.map((id) => engineById(id)).filter(Boolean);
   if (!engineById(state.activeKeyPlatform) && platforms.length) {

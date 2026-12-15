@@ -11,6 +11,8 @@ import { SERPAPI } from "./serpapi.js";
 import { YOU } from "./you.js";
 import { GOOGLE_CSE } from "./googlecse.js";
 import { DUCKDUCKGO } from "./duckduckgo.js";
+import { EPOCHAL } from "./epochal.js";
+import { OCTEN } from "./octen.js";
 
 export const ADAPTERS: EngineAdapter[] = [
   KEENABLE,
@@ -25,12 +27,16 @@ export const ADAPTERS: EngineAdapter[] = [
   YOU,
   GOOGLE_CSE,
   DUCKDUCKGO,
+  EPOCHAL,
+  OCTEN,
 ];
 
 export const KNOWN_IDS = ADAPTERS.map((a) => a.meta.id);
 
 export const SEARCH_ORDER = [
   "keenable",
+  "epochal",
+  "octen",
   "exa",
   "jina",
   "parallel",
@@ -46,6 +52,7 @@ export const SEARCH_ORDER = [
 
 export const FETCH_ORDER = [
   "keenable",
+  "epochal",
   "tavily",
   "jina",
   "parallel",
@@ -63,6 +70,8 @@ export const SERP_ORDER = [
 ];
 
 export const DEFAULT_ENABLED: Record<string, boolean> = {
+  epochal: false,
+  octen: false,
   keenable: true,
   exa: true,
   jina: true,
@@ -78,6 +87,8 @@ export const DEFAULT_ENABLED: Record<string, boolean> = {
 };
 
 export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
+  epochal: false,
+  octen: false,
   keenable: true,
   exa: true,
   jina: true,
@@ -93,6 +104,7 @@ export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
 };
 
 export const DEFAULT_FETCH_ENABLED: Record<string, boolean> = {
+  epochal: false,
   keenable: true,
   tavily: true,
   jina: true,
