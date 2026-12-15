@@ -41,12 +41,14 @@ async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOut
             {
               method: "POST",
               headers: { "content-type": "application/json", "x-api-key": slot.key! },
+              // /v1/search: max_results lives under advanced_settings and max_chars_per_result is gone
+              // (top-level either returns 422). Results past 10 cost extra, so cap at 10.
               body: JSON.stringify({
                 objective: input.query,
                 search_queries: [input.query],
                 mode: "fast",
-                max_results: cap(input.numResults),
-                max_chars_per_result: 500,
+                max_chars_total: 500 * Math.min(cap(input.numResults) ?? 10, 10),
+                advanced_settings: { max_results: Math.min(cap(input.numResults) ?? 10, 10) },
               }),
             },
             { signal: ctx.signal, timeoutMs: 20_000, proxyUrl: slot.proxyUrl },
@@ -104,7 +106,7 @@ async function checkKeyBalance(entry: KeyEntry, ctx: EngineContext): Promise<Key
       {
         method: "POST",
         headers: { "content-type": "application/json", "x-api-key": entry.key },
-        body: JSON.stringify({ objective: "example", search_queries: ["example"], mode: "fast", max_results: 1 }),
+        body: JSON.stringify({ objective: "example", search_queries: ["example"], mode: "fast", advanced_settings: { max_results: 1 } }),
       },
       { signal: ctx.signal, timeoutMs: 12_000, proxyUrl: entry.proxyUrl || ctx.extra?.proxyUrl },
     );
