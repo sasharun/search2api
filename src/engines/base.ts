@@ -166,6 +166,96 @@ function keyTag(engineId: string, key: string): string {
   return `${engineId}:${createHash("sha256").update(key).digest("hex").slice(0, 10)}`;
 }
 
+
+// ---- Per-key load balancing (token bucket + least in-flight + LRU) ----
+// Default per-key request rate (requests/second) from each platform's published limits.
+// Override with env S2A_KEY_RPS_<ENGINE> (e.g. S2A_KEY_RPS_KEENABLE=8). Unknown engines: no bucket, still balanced.
+const DEFAULT_KEY_RPS: Record<string, number> = {
+  keenable: 10, // 10 RPS per organization
+  serper: 5, // 5 QPS per key (account rate limit)
+  parallel: 10, // 600 req/min
+  octen: 10, // free tier 10 QPS
+  exa: 10, // 10 QPS
+  jina: 500 / 60, // 500 RPM with key
+  tavily: 100 / 60, // 100 RPM
+  firecrawl: 10 / 60, // free 10 RPM
+};
+
+function keyRpsFor(engineId: string): number | undefined {
+  const env = process.env[`S2A_KEY_RPS_${engineId.toUpperCase().replace(/[^A-Z0-9]/g, "_")}`];
+  if (env !== undefined && env.trim() !== "") {
+    const v = Number(env);
+    if (Number.isFinite(v) && v > 0) return v;
+    return undefined; // 0 / invalid -> disable bucket
+  }
+  return DEFAULT_KEY_RPS[engineId];
+}
+
+interface KeyBucket { tokens: number; at: number; inFlight: number; }
+const keyBuckets = new Map<string, KeyBucket>();
+let rrSeq = 0;
+const keyLastPick = new Map<string, number>();
+
+function bucketOf(tag: string, rps: number | undefined): KeyBucket {
+  let b = keyBuckets.get(tag);
+  const now = Date.now();
+  const capacity = rps ? Math.max(1, rps) : Infinity;
+  if (!b) {
+    b = { tokens: capacity, at: now, inFlight: 0 };
+    keyBuckets.set(tag, b);
+  } else if (rps) {
+    b.tokens = Math.min(capacity, b.tokens + ((now - b.at) / 1000) * rps);
+    b.at = now;
+  }
+  return b;
+}
+
+/** ms until this key has a token (0 = available now). */
+function msUntilToken(tag: string, rps: number | undefined): number {
+  if (!rps) return 0;
+  const b = bucketOf(tag, rps);
+  return b.tokens >= 1 ? 0 : Math.ceil(((1 - b.tokens) / rps) * 1000);
+}
+
+/** Order keys: available token first, then fewest in-flight, then least recently picked (round-robin). */
+function orderForBalance(engineId: string, tags: (string | null)[]): number[] {
+  const rps = keyRpsFor(engineId);
+  return tags
+    .map((tag, i) => ({
+      i,
+      wait: tag ? msUntilToken(tag, rps) : Number.MAX_SAFE_INTEGER,
+      inFlight: tag ? bucketOf(tag, rps).inFlight : Number.MAX_SAFE_INTEGER,
+      last: tag ? keyLastPick.get(tag) ?? 0 : Number.MAX_SAFE_INTEGER,
+    }))
+    .sort((a, b) => a.wait - b.wait || a.inFlight - b.inFlight || a.last - b.last || a.i - b.i)
+    .map((x) => x.i);
+}
+
+const MAX_TOKEN_WAIT_MS = Number(process.env.S2A_KEY_MAX_WAIT_MS ?? 3000);
+
+/** Reserve a token + in-flight slot synchronously (so concurrent callers see it), return ms to wait. */
+function reserveKey(engineId: string, tag: string): number {
+  const rps = keyRpsFor(engineId);
+  const wait = msUntilToken(tag, rps);
+  const b = bucketOf(tag, rps);
+  if (rps) b.tokens = Math.max(b.tokens - 1, -rps); // allow slight debt
+  b.inFlight += 1;
+  keyLastPick.set(tag, ++rrSeq);
+  return wait > 0 && wait <= MAX_TOKEN_WAIT_MS ? wait : 0;
+}
+
+function releaseKey(tag: string): void {
+  const b = keyBuckets.get(tag);
+  if (b) b.inFlight = Math.max(0, b.inFlight - 1);
+}
+
+export function getKeyLoad(engineId: string, key: string): { inFlight: number; tokens: number | null; rps: number | null } {
+  const tag = keyTag(engineId, key);
+  const rps = keyRpsFor(engineId);
+  const b = bucketOf(tag, rps);
+  return { inFlight: b.inFlight, tokens: rps ? Math.round(b.tokens * 100) / 100 : null, rps: rps ?? null };
+}
+
 export function getKeyRuntime(engineId: string, key: string): KeyRuntimeState {
   const tag = keyTag(engineId, key);
   const st = keyRuntime.get(tag);
@@ -217,7 +307,8 @@ export function resolveActiveEntries(engineId: string, ctx: EngineContext): KeyE
 }
 
 /**
- * Rotate through enabled KeyEntry pool, strictly skipping cooled keys until expiry.
+ * Balance across enabled KeyEntry pool (per-key token bucket from platform rate limits,
+ * then fewest in-flight, then round-robin), strictly skipping cooled keys until expiry.
  * When all keys are cooled, falls back to keyless if allowed, otherwise throws KeyPoolExhaustedError.
  */
 export async function runWithKeyEntries<T>(
@@ -248,7 +339,8 @@ export async function runWithKeyEntries<T>(
 
   const active = mapped.filter((m) => m.until <= now);
   const cooled = mapped.filter((m) => m.until > now).sort((a, b) => a.until - b.until);
-  const ordered = active.map((m) => m.slot);
+  const balanced = orderForBalance(engineId, active.map((m) => m.slot.tag));
+  const ordered = balanced.map((i) => active[i].slot);
 
   if (opts.allowKeylessFallback) {
     ordered.push({
@@ -294,6 +386,10 @@ export async function runWithKeyEntries<T>(
         failCount: prev?.failCount ?? 0,
       });
     }
+    if (slot.tag) {
+      const w = reserveKey(engineId, slot.tag);
+      if (w > 0) await new Promise((r) => setTimeout(r, w));
+    }
     try {
       const res = await fn(slot);
       if (slot.tag) {
@@ -306,8 +402,10 @@ export async function runWithKeyEntries<T>(
           failCount: 0,
         });
       }
+      if (slot.tag) releaseKey(slot.tag);
       return res;
     } catch (err) {
+      if (slot.tag) releaseKey(slot.tag);
       if (err instanceof TargetFetchError) throw err;
       const isRetryableHttp = err instanceof HttpError && retryStatuses.includes(err.status);
       const customRetry = opts.shouldRetryError ? opts.shouldRetryError(err) : false;
