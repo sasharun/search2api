@@ -9,7 +9,7 @@ async function fetchJinaSearchPage(
   gl: string | undefined,
   hl: string | undefined,
   ctx: EngineContext,
-  opts: { num?: number; provider?: "google" | "bing" } = {},
+  opts: { num?: number; provider?: "google" | "bing"; noCache?: boolean } = {},
 ): Promise<{ title: string; url: string; snippet?: string }[]> {
   if (!resolveActiveEntries("jina", ctx).length) throw new NeedsKeyError("jina", SIGNUP);
   const u = new URL("https://s.jina.ai/");
@@ -33,6 +33,8 @@ async function fetchJinaSearchPage(
             ...bearer(slot.key),
             accept: "application/json",
             "x-respond-with": "no-content",
+            // Jina caches search results (~1 h) unless told not to; SERP needs live rankings.
+            ...(opts.noCache ? { "x-no-cache": "true" } : {}),
           },
         },
         { signal: ctx.signal, timeoutMs: 12_000, proxyUrl: slot.proxyUrl },
@@ -113,7 +115,7 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
     num,
     startPage,
     async (page) => {
-      const items = await fetchJinaSearchPage(input.query, page, input.gl, input.hl, ctx, { num: 10, provider: "google" });
+      const items = await fetchJinaSearchPage(input.query, page, input.gl, input.hl, ctx, { num: 10, provider: "google", noCache: true });
       return {
         organic: items.map((it, idx) => ({ position: idx + 1, title: it.title, url: it.url, snippet: it.snippet })),
         totalResults: null,
