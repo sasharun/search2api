@@ -176,7 +176,7 @@ const DEFAULT_KEY_RPS: Record<string, number> = {
   parallel: 10, // 600 req/min
   octen: 10, // free tier 10 QPS
   exa: 10, // 10 QPS
-  jina: 500 / 60, // 500 RPM with key
+  jina: 100 / 60, // s.jina.ai 100 RPM per free key (r.jina.ai is 500 RPM; use the stricter one)
   tavily: 100 / 60, // 100 RPM
   firecrawl: 10 / 60, // free 10 RPM
 };
