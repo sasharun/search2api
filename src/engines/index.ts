@@ -35,8 +35,6 @@ export const KNOWN_IDS = ADAPTERS.map((a) => a.meta.id);
 
 export const SEARCH_ORDER = [
   "keenable",
-  "epochal",
-  "octen",
   "exa",
   "jina",
   "parallel",
@@ -48,17 +46,19 @@ export const SEARCH_ORDER = [
   "you",
   "google-cse",
   "duckduckgo",
+  "epochal",
+  "octen",
 ];
 
 export const FETCH_ORDER = [
   "keenable",
-  "epochal",
   "tavily",
   "jina",
   "parallel",
   "firecrawl",
   "apify",
   "exa",
+  "epochal",
 ];
 
 export const SERP_ORDER = [
