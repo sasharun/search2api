@@ -1,0 +1,293 @@
+import type { Attempt, Capability, EngineAdapter, EngineContext, FetchInput, FetchResponse, HistoryRecord, SearchInput, SearchOutcome, SearchResponse, SerpInput, SerpOutcome, SerpResponse } from './types.js';
+import type { EngineConfig, PolyConfig } from './config.js';
+import type { UsageStore } from './usage.js';
+import { quotaStatus, remainingPct, requestCost } from './quota.js';
+import { fetchRemoteQuotaCached, recordRemoteConsumption } from './status.js';
+import { HttpError, KeyPoolExhaustedError, parseRetryAfterMs, TargetFetchError } from './engines/base.js';
+import { hasTimeFilter, normalizeSearchTime, describeSearchTime } from './search-time.js';
+import { abortable } from './abort.js';
+
+export type RouterErrorCode = 'INVALID_INPUT' | 'UNKNOWN_PROVIDER' | 'NO_AVAILABLE_ENGINE' | 'TIMEOUT' | 'UPSTREAM_FAILURE';
+
+export class RouterError extends Error {
+  constructor(
+    message: string,
+    public readonly attempts: Attempt[],
+    public readonly code: RouterErrorCode = 'UPSTREAM_FAILURE',
+  ) {
+    super(message);
+    this.name = 'RouterError';
+  }
+}
+
+interface Candidate { adapter: EngineAdapter; ctx: EngineContext; }
+interface Health { identity: string; failures: number; until: number; reserved: number; }
+export interface RouterOptions {
+  preferEngine?: string;
+  signal?: AbortSignal;
+  /** Explicit provider or test mode: no failover, including disabled engines. */
+  onlyEngine?: string;
+  /** Optional single-key override for per-key diagnostic testing. */
+  onlyKeyId?: string;
+}
+
+export function isCapabilityEnabled(e: EngineConfig, kind: Capability): boolean {
+  if (!e.enabled) return false;
+  if (kind === 'search') return e.searchEnabled !== false;
+  if (kind === 'fetch') return e.fetchEnabled !== false;
+  return e.serpEnabled !== false;
+}
+
+export function hasAvailableCredentials(adapter: EngineAdapter, e: EngineConfig, kind: Capability): boolean {
+  const hasEnabledKey = (e.keys ?? []).some((k) => k.enabled && k.key.trim());
+  const hasKey = hasEnabledKey || Boolean(e.apiKey?.trim());
+  if (hasKey) return true;
+  if (adapter.meta.keyless === 'no') return false;
+  if (adapter.meta.keylessCapabilities && !adapter.meta.keylessCapabilities.includes(kind)) return false;
+  return true;
+}
+
+export class SearchRouter {
+  private rr = new Map<string, number>();
+  private health = new Map<string, Health>();
+  constructor(private readonly opts: {
+    getConfig(): PolyConfig; usage: UsageStore; adapters: EngineAdapter[];
+    history?: { record(entry: HistoryRecord): void }; now?: () => number;
+  }) {}
+
+  private now(): number { return this.opts.now?.() ?? Date.now(); }
+  private state(c: Candidate): Health {
+    const id = c.adapter.meta.id;
+    const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl]), c.ctx.extra]);
+    let state = this.health.get(id);
+    if (!state || state.identity !== identity) { state = { identity, failures: 0, until: 0, reserved: 0 }; this.health.set(id, state); }
+    return state;
+  }
+
+  private failure(c: Candidate, err: unknown): void {
+    // URL-specific target extraction failures should not penalize the whole engine.
+    if (err instanceof TargetFetchError) return;
+    const state = this.state(c); state.failures++;
+    if (err instanceof KeyPoolExhaustedError) {
+      if (err.retryAt && err.retryAt > this.now()) {
+        state.until = err.retryAt;
+        return;
+      }
+      state.until = this.now() + (err.status === 429 ? 180_000 : 60_000);
+      return;
+    }
+    const status = err instanceof HttpError ? err.status : undefined;
+    let delay = 0;
+    if (status === 429) {
+      delay = parseRetryAfterMs((err as HttpError).retryAfter, this.now()) ?? 30_000;
+    } else if (status === 401 || status === 403) delay = 60_000;
+    else if (state.failures >= 2) delay = Math.min(300_000, 30_000 * 2 ** Math.min(4, state.failures - 2));
+    state.until = this.now() + delay;
+  }
+
+  private async chain(kind: Capability, signal: AbortSignal, opts: RouterOptions, searchInput?: SearchInput): Promise<{ candidates: Candidate[]; earliestRetryAt?: number }> {
+    signal.throwIfAborted();
+    const cfg = this.opts.getConfig();
+    const byId = new Map(this.opts.adapters.map(a => [a.meta.id, a]));
+    const onlyEngine = opts.onlyEngine;
+    const prefer = onlyEngine ?? opts.preferEngine;
+    if (onlyEngine && !byId.has(onlyEngine)) {
+      throw new RouterError(`未知的引擎 ID: ${onlyEngine}`, [], 'UNKNOWN_PROVIDER');
+    }
+    const order = onlyEngine
+      ? [onlyEngine]
+      : kind === 'fetch'
+        ? cfg.fetchOrder
+        : kind === 'serp'
+          ? (cfg.serpOrder ?? [])
+          : cfg.engines.map(e => e.id);
+    const entries: Candidate[] = [];
+    let earliestRetryAt: number | undefined;
+
+    for (const id of new Set(order)) {
+      const adapter = byId.get(id); const e = cfg.engines.find(e => e.id === id);
+      const hasHandler = kind === 'search' ? adapter?.search : kind === 'fetch' ? adapter?.fetchUrl : adapter?.serp;
+      if (!adapter || !e || (!onlyEngine && !isCapabilityEnabled(e, kind)) || !hasHandler) continue;
+      if (!onlyEngine && !hasAvailableCredentials(adapter, e, kind)) continue;
+      let keys = e.keys;
+      if (opts.onlyKeyId && keys) {
+        const picked = keys.find((k) => k.id === opts.onlyKeyId);
+        if (!picked) throw new RouterError(`找不到指定的 Key (${opts.onlyKeyId})`, [], 'INVALID_INPUT');
+        keys = [{ ...picked, enabled: true }];
+      }
+      const c: Candidate = { adapter, ctx: { apiKey: e.apiKey, keys, extra: e.extra, signal } };
+      if (searchInput && hasTimeFilter(searchInput) && !adapter.supportsSearchTime?.(searchInput, c.ctx)) continue;
+      const until = this.state(c).until;
+      if (!onlyEngine && until > this.now()) {
+        if (!earliestRetryAt || until < earliestRetryAt) earliestRetryAt = until;
+        continue;
+      }
+      entries.push(c);
+    }
+
+    const mode = cfg.settings.routingMode ?? 'priority';
+    if (mode === 'priority' || onlyEngine) {
+      let ordered = entries;
+      if (prefer) {
+        ordered = [
+          ...ordered.filter(c => c.adapter.meta.id === prefer),
+          ...ordered.filter(c => c.adapter.meta.id !== prefer),
+        ];
+      }
+      return { candidates: ordered, earliestRetryAt };
+    }
+
+    const rated = await abortable(Promise.all(entries.map(async c => {
+      const remote = c.adapter.meta.quotaEndpoint ? (await fetchRemoteQuotaCached(c.adapter, c.ctx)).quota : null;
+      const pct = remainingPct(quotaStatus(c.adapter, c.ctx, cfg, this.opts.usage, remote));
+      return { c, pct };
+    })), signal);
+    const groups = [
+      rated.filter(r => r.pct === null || r.pct > 0.1),
+      rated.filter(r => r.pct !== null && r.pct > 0 && r.pct <= 0.1),
+      cfg.settings.strictFreeMode ? [] : rated.filter(r => r.pct !== null && r.pct <= 0),
+    ];
+    const pool = JSON.stringify([kind, Boolean(searchInput && hasTimeFilter(searchInput)), rated.map(r => r.c.adapter.meta.id).sort()]);
+    const turn = prefer ? 0 : (this.rr.get(pool) ?? 0);
+    if (!prefer) this.rr.set(pool, turn + 1);
+    let ordered = groups.flatMap(group => {
+      const start = group.length ? turn % group.length : 0;
+      return [...group.slice(start), ...group.slice(0, start)];
+    }).map(r => r.c);
+    if (prefer) ordered = [...ordered.filter(c => c.adapter.meta.id === prefer), ...ordered.filter(c => c.adapter.meta.id !== prefer)];
+    return { candidates: ordered, earliestRetryAt };
+  }
+
+  private recordUsage(c: Candidate, kind: Capability, input: SearchInput | FetchInput | SerpInput, error?: string): void {
+    try { this.opts.usage.record(c.adapter.meta.id, kind, error, requestCost(c.adapter, kind, input), c.adapter.meta.quota?.timeZone); }
+    catch { console.error('[search2api] Failed to save usage.'); }
+  }
+
+  private async execute(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<{ value: SearchOutcome | SerpOutcome | string; engine: string; attempts: Attempt[] }> {
+    const start = Date.now();
+    const cfg = this.opts.getConfig();
+    const timeoutSec =
+      kind === 'search'
+        ? (cfg.settings.searchTimeoutSec ?? 20)
+        : kind === 'fetch'
+          ? (cfg.settings.fetchTimeoutSec ?? 45)
+          : (cfg.settings.serpTimeoutSec ?? 90);
+    const timeoutMs = timeoutSec * 1000;
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort(new Error(`请求总超时（已超过 ${timeoutSec}s）`));
+    }, timeoutMs);
+    const signal = opts.signal ? AbortSignal.any([opts.signal, controller.signal]) : controller.signal;
+    const attempts: Attempt[] = [];
+    const rawInput =
+      kind === 'search'
+        ? [(input as SearchInput).query, hasTimeFilter(input as SearchInput) ? `[${describeSearchTime(input as SearchInput)}]` : ''].filter(Boolean).join(' ')
+        : kind === 'serp'
+          ? `${(input as SerpInput).query} [${(input as SerpInput).gl || 'us'}/${(input as SerpInput).hl || 'en'}]`
+          : (input as FetchInput).url;
+    try {
+      const { candidates, earliestRetryAt } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined);
+      if (!candidates.length) {
+        const retryHint = earliestRetryAt ? `（所有候选引擎冷却中，最早 ${Math.max(1, Math.ceil((earliestRetryAt - this.now()) / 1000))}s 后恢复）` : '';
+        const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
+        throw new RouterError(`当前没有可用的 ${label} 引擎${retryHint}，请检查链路开关或 Key 配置。`, attempts, 'NO_AVAILABLE_ENGINE');
+      }
+      for (const c of candidates) {
+        signal.throwIfAborted();
+        let reservation: Health | undefined;
+        const cost = requestCost(c.adapter, kind, input);
+        if (cfg.settings.strictFreeMode) {
+          const remote = c.adapter.meta.quotaEndpoint ? (await fetchRemoteQuotaCached(c.adapter, c.ctx)).quota : null;
+          const quota = quotaStatus(c.adapter, c.ctx, cfg, this.opts.usage, remote);
+          const health = this.state(c);
+          if (quota.limit !== null && quota.used !== null && quota.used + health.reserved + cost > quota.limit) continue;
+          health.reserved += cost;
+          reservation = health;
+        }
+        const at = Date.now();
+        let value: SearchOutcome | SerpOutcome | string;
+        try {
+          value = await abortable<SearchOutcome | SerpOutcome | string>(
+            kind === 'search'
+              ? c.adapter.search!(input as SearchInput, c.ctx)
+              : kind === 'fetch'
+                ? c.adapter.fetchUrl!(input as FetchInput, c.ctx)
+                : c.adapter.serp!(input as SerpInput, c.ctx),
+            signal,
+          );
+          signal.throwIfAborted();
+        } catch (err) {
+          const elapsed = Date.now() - at;
+          if (signal.aborted) {
+            const reasonMsg = timedOut ? `超时 (${timeoutSec}s)` : '请求已取消';
+            attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error: reasonMsg });
+            throw new RouterError(reasonMsg, attempts, 'TIMEOUT');
+          }
+          const error = err instanceof Error ? err.message : String(err);
+          this.failure(c, err); this.recordUsage(c, kind, input, error);
+          attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error });
+          continue;
+        } finally {
+          if (reservation) reservation.reserved -= cost;
+        }
+        const health = this.state(c); health.failures = 0; health.until = 0;
+        this.recordUsage(c, kind, input);
+        recordRemoteConsumption(c.adapter, c.ctx, requestCost(c.adapter, kind, input));
+        attempts.push({ engine: c.adapter.meta.id, ok: true, ms: Date.now() - at });
+        const resultSummary =
+          typeof value === 'string'
+            ? { chars: value.length, markdown: value }
+            : 'organic' in value
+              ? { count: value.organic.length, organic: value.organic }
+              : { count: value.items.length, items: value.items };
+        this.opts.history?.record({ kind, input: rawInput, engine: c.adapter.meta.id, ok: true, ms: Date.now() - start, attempts, result: resultSummary });
+        return { value, engine: c.adapter.meta.id, attempts };
+      }
+      const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
+      const message = attempts.length === candidates.length
+        ? `全部 ${attempts.length} 个 ${label} 引擎均失败。`
+        : '可用免费额度已耗尽。';
+      throw new RouterError(message, attempts, 'UPSTREAM_FAILURE');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.opts.history?.record({ kind, input: rawInput, engine: null, ok: false, ms: Date.now() - start, attempts, error: message });
+      if (err instanceof RouterError) throw err;
+      throw new RouterError(message, attempts, timedOut ? 'TIMEOUT' : 'UPSTREAM_FAILURE');
+    } finally { clearTimeout(timer); }
+  }
+
+  async search(input: SearchInput, opts: RouterOptions = {}): Promise<SearchResponse> {
+    try {
+      input = normalizeSearchTime(input, this.now());
+    } catch (err) {
+      throw new RouterError(err instanceof Error ? err.message : String(err), [], 'INVALID_INPUT');
+    }
+    const configured = this.opts.getConfig().settings.defaultNumResults;
+    const numResults = input.numResults ?? (configured === null ? undefined : configured ?? 5);
+    const { value, engine, attempts } = await this.execute('search', { ...input, numResults }, opts);
+    return { ...(value as SearchOutcome), engine, attempts };
+  }
+
+  async fetchUrl(input: FetchInput, opts: RouterOptions = {}): Promise<FetchResponse> {
+    let parsed: URL;
+    try {
+      parsed = new URL(input.url);
+    } catch {
+      throw new RouterError(`无效的 URL: ${input.url}`, [], 'INVALID_INPUT');
+    }
+    if (!['http:', 'https:'].includes(parsed.protocol)) {
+      throw new RouterError(`仅支持 http:// 或 https:// 网址，收到: ${parsed.protocol}`, [], 'INVALID_INPUT');
+    }
+    const { value, engine, attempts } = await this.execute('fetch', input, opts);
+    return { markdown: value as string, engine, attempts };
+  }
+
+  async serp(input: SerpInput, opts: RouterOptions = {}): Promise<SerpResponse> {
+    const query = (input.query || '').trim();
+    if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
+    const { value, engine, attempts } = await this.execute('serp', { ...input, query }, opts);
+    return { ...(value as SerpOutcome), engine, attempts };
+  }
+}

@@ -1,0 +1,273 @@
+import { createHash } from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { KeyEntry } from "./types.js";
+
+export type RoutingMode = "priority" | "round-robin";
+
+export interface EngineConfig {
+  id: string;
+  enabled: boolean;
+  searchEnabled?: boolean;
+  fetchEnabled?: boolean;
+  serpEnabled?: boolean;
+  /** Legacy comma-separated key string; auto-migrated into `keys` and kept in sync for backward compatibility. */
+  apiKey?: string;
+  /** Structured per-key pool with individual label, toggle, proxy, optional baseUrl, and cached balance. */
+  keys?: KeyEntry[];
+  extra?: Record<string, string>;
+}
+
+export interface Settings {
+  port: number;
+  token: string;
+  routingMode?: RoutingMode;
+  monthlyLimits: Record<string, number>;
+  dailyLimits?: Record<string, number>;
+  strictFreeMode?: boolean;
+  requestTimeoutMs?: number;
+  /** Per-capability total request timeouts in seconds (5..300). */
+  searchTimeoutSec?: number;
+  fetchTimeoutSec?: number;
+  serpTimeoutSec?: number;
+  defaultNumResults?: number | null;
+}
+
+export interface PolyConfig {
+  version: 1;
+  engines: EngineConfig[];
+  fetchOrder: string[];
+  serpOrder?: string[];
+  settings: Settings;
+}
+
+export function configDir(): string {
+  const explicit = process.env.SEARCH2API_HOME || process.env.SEARCH_ROTATION_HOME;
+  if (explicit) return explicit;
+  const dir = path.join(os.homedir(), ".config", "search2api");
+  // Installs created before the rename keep working: reuse the legacy directory until it is moved.
+  const legacy = path.join(os.homedir(), ".config", "web-research-hub");
+  if (!fs.existsSync(dir) && fs.existsSync(legacy)) return legacy;
+  return dir;
+}
+
+export interface ConfigDefaults {
+  knownIds: string[];
+  searchOrder: string[];
+  fetchOrder: string[];
+  serpOrder?: string[];
+  defaultEnabled: Record<string, boolean>;
+  defaultSearchEnabled?: Record<string, boolean>;
+  defaultFetchEnabled?: Record<string, boolean>;
+  defaultSerpEnabled?: Record<string, boolean>;
+  requiredKeyIds?: string[];
+}
+
+export function makeKeyId(engineId: string, key: string): string {
+  return "k_" + createHash("sha256").update(`${engineId}:${key}`).digest("hex").slice(0, 10);
+}
+
+function splitRawKeys(raw?: string): string[] {
+  if (!raw) return [];
+  return raw
+    .split(/[\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function syncEngineKeys(engine: EngineConfig): EngineConfig {
+  const seen = new Set<string>();
+  const normalized: KeyEntry[] = [];
+
+  if (Array.isArray(engine.keys) && engine.keys.length > 0) {
+    for (const raw of engine.keys) {
+      if (!raw || typeof raw.key !== "string" || !raw.key.trim()) continue;
+      const key = raw.key.trim();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      normalized.push({
+        id: typeof raw.id === "string" && raw.id.trim() ? raw.id.trim() : makeKeyId(engine.id, key),
+        label: typeof raw.label === "string" && raw.label.trim() ? raw.label.trim() : undefined,
+        key,
+        enabled: raw.enabled !== false,
+        proxyUrl: typeof raw.proxyUrl === "string" && raw.proxyUrl.trim() ? raw.proxyUrl.trim() : undefined,
+        baseUrl: typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? raw.baseUrl.trim() : undefined,
+        balance: raw.balance && typeof raw.balance === "object" ? raw.balance : undefined,
+      });
+    }
+  } else if (engine.apiKey) {
+    const baseUrl = engine.extra?.baseUrl?.trim() || undefined;
+    const rawList = splitRawKeys(engine.apiKey);
+    rawList.forEach((key, idx) => {
+      if (seen.has(key)) return;
+      seen.add(key);
+      normalized.push({
+        id: makeKeyId(engine.id, key),
+        label: rawList.length > 1 ? `Key #${idx + 1}` : baseUrl ? "主池" : "主 Key",
+        key,
+        enabled: true,
+        baseUrl,
+      });
+    });
+  }
+
+  engine.keys = normalized;
+  const activeKeys = normalized.filter((k) => k.enabled).map((k) => k.key);
+  engine.apiKey = activeKeys.length > 0 ? activeKeys.join(",") : normalized.length > 0 ? normalized.map((k) => k.key).join(",") : undefined;
+  return engine;
+}
+
+export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
+  const known = new Set(d.knownIds);
+  const rawEngines: EngineConfig[] = Array.isArray((raw as any)?.engines)
+    ? (raw as any).engines
+        .filter((e: any) => e && typeof e.id === "string" && known.has(e.id))
+        .map((e: any): EngineConfig => {
+          const enabled = typeof e.enabled === "boolean" ? e.enabled : d.defaultEnabled[e.id] ?? true;
+          const base: EngineConfig = {
+            id: e.id as string,
+            enabled,
+            searchEnabled: typeof e.searchEnabled === "boolean" ? e.searchEnabled : enabled,
+            fetchEnabled: typeof e.fetchEnabled === "boolean" ? e.fetchEnabled : enabled,
+            serpEnabled: typeof e.serpEnabled === "boolean" ? e.serpEnabled : d.defaultSerpEnabled?.[e.id] ?? enabled,
+            apiKey: typeof e.apiKey === "string" && e.apiKey.trim() ? e.apiKey.trim() : undefined,
+            keys: Array.isArray(e.keys) ? e.keys : undefined,
+            extra:
+              e.extra && typeof e.extra === "object" && !Array.isArray(e.extra)
+                ? (Object.fromEntries(
+                    Object.entries(e.extra).filter(([, v]) => typeof v === "string"),
+                  ) as Record<string, string>)
+                : undefined,
+          };
+          return syncEngineKeys(base);
+        })
+    : [];
+  const have = new Set(rawEngines.map((e) => e.id));
+  for (const id of d.knownIds) {
+    if (!have.has(id)) {
+      const enabled = d.defaultEnabled[id] ?? true;
+      rawEngines.push(
+        syncEngineKeys({
+          id,
+          enabled,
+          searchEnabled: d.defaultSearchEnabled?.[id] ?? enabled,
+          fetchEnabled: d.defaultFetchEnabled?.[id] ?? enabled,
+          serpEnabled: d.defaultSerpEnabled?.[id] ?? false,
+        }),
+      );
+    }
+  }
+
+  const fetchSet = new Set(d.fetchOrder);
+  const fo: string[] = Array.isArray((raw as any)?.fetchOrder)
+    ? (raw as any).fetchOrder.filter((id: unknown) => typeof id === "string" && fetchSet.has(id as string))
+    : [];
+  for (const id of d.fetchOrder) {
+    if (!fo.includes(id)) fo.push(id);
+  }
+
+  const defaultSerpOrder = d.serpOrder ?? [];
+  const serpSet = new Set(defaultSerpOrder);
+  const so: string[] = Array.isArray((raw as any)?.serpOrder)
+    ? (raw as any).serpOrder.filter((id: unknown) => typeof id === "string" && serpSet.has(id as string))
+    : [];
+  for (const id of defaultSerpOrder) {
+    if (!so.includes(id)) so.push(id);
+  }
+
+  const seen = new Set<string>();
+  const engines = rawEngines.filter((e) => {
+    if (seen.has(e.id)) return false;
+    seen.add(e.id);
+    return true;
+  });
+  for (const engine of engines) {
+    const hasEnabledKey = (engine.keys ?? []).some((k) => k.enabled);
+    if (d.requiredKeyIds?.includes(engine.id) && !hasEnabledKey) {
+      engine.enabled = false;
+    }
+  }
+  const s = (raw as any)?.settings ?? {};
+  const rawLimits =
+    s.monthlyLimits && typeof s.monthlyLimits === "object" && !Array.isArray(s.monthlyLimits)
+      ? s.monthlyLimits
+      : {};
+  const monthlyLimits: Record<string, number> = {};
+  for (const [k, v] of Object.entries(rawLimits)) {
+    if (typeof v === "number" && Number.isFinite(v) && v >= 0) monthlyLimits[k] = v;
+  }
+  const routingMode: RoutingMode = s.routingMode === "round-robin" ? "round-robin" : "priority";
+  const clampSec = (v: unknown, fallback: number): number => {
+    const n = Number(v);
+    return Number.isInteger(n) && n >= 5 && n <= 300 ? n : fallback;
+  };
+  const legacyTimeoutMs =
+    Number.isInteger(s.requestTimeoutMs) && s.requestTimeoutMs >= 1000 && s.requestTimeoutMs <= 300_000
+      ? s.requestTimeoutMs
+      : 45_000;
+  return {
+    version: 1,
+    engines,
+    fetchOrder: fo,
+    serpOrder: so,
+    settings: {
+      port: Number.isInteger(s.port) && s.port >= 1024 && s.port <= 65535 ? s.port : 6277,
+      token: typeof s.token === "string" ? s.token : "",
+      routingMode,
+      monthlyLimits,
+      dailyLimits: Object.fromEntries(
+        Object.entries(s.dailyLimits ?? {}).filter(([, v]) => typeof v === "number" && Number.isFinite(v) && v >= 0),
+      ) as Record<string, number>,
+      strictFreeMode: s.strictFreeMode === true,
+      defaultNumResults:
+        s.defaultNumResults === null
+          ? null
+          : Number.isInteger(s.defaultNumResults) && s.defaultNumResults >= 1 && s.defaultNumResults <= 20
+            ? s.defaultNumResults
+            : 5,
+      requestTimeoutMs: legacyTimeoutMs,
+      searchTimeoutSec: clampSec(s.searchTimeoutSec, 20),
+      fetchTimeoutSec: clampSec(s.fetchTimeoutSec, Math.round(legacyTimeoutMs / 1000)),
+      serpTimeoutSec: clampSec(s.serpTimeoutSec, 90),
+    },
+  };
+}
+
+export class ConfigStore {
+  readonly dir: string;
+  readonly file: string;
+
+  constructor(dir: string = configDir()) {
+    this.dir = dir;
+    this.file = path.join(dir, "config.json");
+  }
+
+  load(d: ConfigDefaults): PolyConfig {
+    fs.mkdirSync(this.dir, { recursive: true });
+    if (!fs.existsSync(this.file)) {
+      const cfg = normalizeConfig(null, d);
+      this.save(cfg);
+      return cfg;
+    }
+    let raw: unknown;
+    try {
+      raw = JSON.parse(fs.readFileSync(this.file, "utf8"));
+    } catch (err) {
+      throw new Error(`Invalid config JSON at ${this.file}: ${(err as Error).message}`);
+    }
+    return normalizeConfig(raw, d);
+  }
+
+  save(cfg: PolyConfig): void {
+    fs.mkdirSync(this.dir, { recursive: true });
+    const tmp = `${this.file}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2) + "\n", { mode: 0o600 });
+    fs.renameSync(tmp, this.file);
+    try {
+      fs.chmodSync(this.file, 0o600);
+    } catch {
+      /* chmod optional */
+    }
+  }
+}

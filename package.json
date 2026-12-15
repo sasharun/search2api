@@ -1,0 +1,80 @@
+{
+  "name": "search2api",
+  "version": "0.1.0",
+  "description": "Multi-provider web Search / Fetch / SERP gateway: priority failover or round-robin across Keenable, Tavily, Exa, Firecrawl, Parallel, Serper, SerpApi, Apify, Jina, Google PSE, You.com and DuckDuckGo, exposed as one REST API and an MCP server, with a local dashboard for key pools, routing and quotas.",
+  "type": "module",
+  "license": "MIT",
+  "author": {
+    "name": "Gavin",
+    "url": "https://github.com/sasharun"
+  },
+  "bin": {
+    "search2api": "dist/index.js"
+  },
+  "main": "dist/index.js",
+  "files": [
+    "dist",
+    "static",
+    "docs",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.3.0"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "web-search",
+    "serp",
+    "scraping",
+    "fetch",
+    "failover",
+    "round-robin",
+    "api-gateway",
+    "keenable",
+    "tavily",
+    "exa",
+    "firecrawl",
+    "parallel",
+    "serper",
+    "serpapi",
+    "apify",
+    "jina",
+    "search"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "prepare": "npm run build",
+    "dev": "tsx src/index.ts --http --port 6277",
+    "start": "node dist/index.js --http --port 6277",
+    "test": "node --import tsx --test test/*.test.ts",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@hono/node-server": "^2.1.1",
+    "@modelcontextprotocol/sdk": "^1.17.0",
+    "hono": "^4.9.0",
+    "undici": "^8.14.1",
+    "zod": "^4.5.4"
+  },
+  "devDependencies": {
+    "@types/node": "^26.4.1",
+    "tsx": "^4.19.0",
+    "typescript": "^7.0.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/sasharun/search2api.git"
+  },
+  "homepage": "https://github.com/sasharun/search2api#readme",
+  "bugs": {
+    "url": "https://github.com/sasharun/search2api/issues"
+  },
+  "contributors": [
+    {
+      "name": "Robin Bially",
+      "url": "https://github.com/robin-bially"
+    }
+  ]
+}

@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.build/
+*.log
+.DS_Store
+
+# Local browser QA captures
+/qa/
+
+# Local secrets
+.env
+.env.*
+*.env

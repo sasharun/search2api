@@ -1,0 +1,287 @@
+#!/usr/bin/env node
+import { parseArgs } from "node:util";
+import { createServer } from "node:net";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { ConfigStore, configDir, syncEngineKeys, type PolyConfig } from "./config.js";
+import {
+  ADAPTERS,
+  SEARCH_ORDER,
+  FETCH_ORDER,
+  SERP_ORDER,
+  DEFAULT_ENABLED,
+  DEFAULT_SEARCH_ENABLED,
+  DEFAULT_FETCH_ENABLED,
+  DEFAULT_SERP_ENABLED,
+  KNOWN_IDS,
+} from "./engines/index.js";
+import { UsageStore } from "./usage.js";
+import { HistoryStore } from "./history.js";
+import { SearchRouter, RouterError } from "./router.js";
+import { buildStatus, clearRemoteQuotaCache } from "./status.js";
+import { buildMcpServer } from "./mcp/server.js";
+import { mountMcpHttp } from "./mcp/http.js";
+import { buildWebApp } from "./web/app.js";
+import type { Capability, TestResult } from "./types.js";
+import { VERSION } from "./version.js";
+import { mountSecurity } from "./web/security.js";
+
+function findFreePort(start: number, host: string, tries = 20): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const attempt = (port: number) => {
+      if (port > start + tries) {
+        reject(new Error(`No free port found starting at ${start}`));
+        return;
+      }
+      const srv = createServer();
+      srv.unref();
+      srv.on("error", () => attempt(port + 1));
+      srv.listen(port, host, () => {
+        srv.close(() => resolve(port));
+      });
+    };
+    attempt(start);
+  });
+}
+
+function openBrowser(url: string): void {
+  try {
+    const command = process.platform === "darwin" ? "open" : process.platform === "win32" ? "cmd" : "xdg-open";
+    const args = process.platform === "win32" ? ["/c", "start", "", url] : [url];
+    const child = spawn(command, args, { detached: true, stdio: "ignore" });
+    child.on("error", () => console.error("[search2api] Could not open browser automatically."));
+    child.unref();
+  } catch {
+    console.error("[search2api] Could not open browser automatically.");
+  }
+}
+
+/**
+ * Optionally bootstrap empty engine keys from an existing ~/.config/web-research.env file
+ * (only fills missing keys, never overwrites edits saved in the Dashboard).
+ */
+function seedFromEnvFile(cfg: PolyConfig, envFile: string | undefined): boolean {
+  if (!envFile || !fs.existsSync(envFile)) return false;
+  const env: Record<string, string> = {};
+  for (const rawLine of fs.readFileSync(envFile, "utf8").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || !line.includes("=")) continue;
+    const idx = line.indexOf("=");
+    env[line.slice(0, idx).trim()] = line.slice(idx + 1).trim();
+  }
+  let dirty = false;
+  const setEngine = (id: string, key?: string, extra?: Record<string, string>) => {
+    const eng = cfg.engines.find((e) => e.id === id);
+    if (!eng) return;
+    if (extra) {
+      eng.extra = { ...(eng.extra ?? {}) };
+      for (const [k, v] of Object.entries(extra)) {
+        if (v && !eng.extra[k]) {
+          eng.extra[k] = v;
+          dirty = true;
+        }
+      }
+      if (Object.keys(eng.extra).length === 0) delete eng.extra;
+    }
+    if (key && !(eng.keys?.length) && !eng.apiKey) {
+      eng.apiKey = key;
+      eng.enabled = true;
+      syncEngineKeys(eng);
+      dirty = true;
+    }
+  };
+  if (env.KEENABLE_API_KEY) setEngine("keenable", env.KEENABLE_API_KEY);
+  if (env.TAVILY_API_KEY) {
+    setEngine("tavily", env.TAVILY_API_KEY, {
+      ...(env.TAVILY_API_URL ? { baseUrl: env.TAVILY_API_URL } : {}),
+      extractDepth: "advanced",
+    });
+  }
+  if (env.JINA_API_KEY) setEngine("jina", env.JINA_API_KEY);
+  if (env.SERPER_API_KEY) setEngine("serper", env.SERPER_API_KEY);
+  if (env.PARALLEL_API_KEY) setEngine("parallel", env.PARALLEL_API_KEY);
+  if (env.FIRECRAWL_API_KEY) setEngine("firecrawl", env.FIRECRAWL_API_KEY);
+  if (env.APIFY_API_KEY) setEngine("apify", env.APIFY_API_KEY);
+  if (env.SERPAPI_API_KEY) setEngine("serpapi", env.SERPAPI_API_KEY);
+  return dirty;
+}
+
+async function main(): Promise<void> {
+  const args = parseArgs({
+    options: {
+      http: { type: "boolean", default: false },
+      port: { type: "string" },
+      host: { type: "string" },
+      "public-origin": { type: "string" },
+      token: { type: "string" },
+      open: { type: "boolean", default: false },
+      "no-dashboard": { type: "boolean", default: false },
+    },
+  }).values;
+
+  const store = new ConfigStore();
+  const defaults = {
+    knownIds: KNOWN_IDS,
+    searchOrder: SEARCH_ORDER,
+    fetchOrder: FETCH_ORDER,
+    serpOrder: SERP_ORDER,
+    defaultEnabled: DEFAULT_ENABLED,
+    defaultSearchEnabled: DEFAULT_SEARCH_ENABLED,
+    defaultFetchEnabled: DEFAULT_FETCH_ENABLED,
+    defaultSerpEnabled: DEFAULT_SERP_ENABLED,
+    requiredKeyIds: ADAPTERS.filter((a) => a.meta.keyless === "no").map((a) => a.meta.id),
+  };
+  let cfg = store.load(defaults);
+  if (seedFromEnvFile(cfg, process.env.SEARCH2API_SEED_ENV ?? process.env.WEB_RESEARCH_SEED_ENV)) {
+    store.save(cfg);
+  }
+  const getConfig = () => (cfg = store.load(defaults));
+  const usage = new UsageStore(configDir());
+  const history = new HistoryStore(path.join(configDir(), "history.json"));
+  const router = new SearchRouter({ getConfig, usage, adapters: ADAPTERS, history });
+
+  const month = () => usage.monthKey();
+  const status = () => buildStatus(getConfig(), usage, ADAPTERS);
+  const saveConfig = (next: PolyConfig): void => {
+    store.save(next);
+    cfg = next;
+    clearRemoteQuotaCache();
+  };
+
+  const testEngine = async (id: string, kind: Capability, arg: string, signal?: AbortSignal, keyId?: string): Promise<TestResult> => {
+    const adapter = ADAPTERS.find((a) => a.meta.id === id);
+    if (!adapter) return { ok: false, ms: 0, error: "未知引擎" };
+    if (kind === "search" && !adapter.search) return { ok: false, ms: 0, error: "该引擎不支持 Search" };
+    if (kind === "fetch" && !adapter.fetchUrl) return { ok: false, ms: 0, error: "该引擎不支持 Fetch" };
+    if (kind === "serp" && !adapter.serp) return { ok: false, ms: 0, error: "该引擎不支持 SERP" };
+    const start = Date.now();
+    try {
+      if (kind === "search") {
+        const out = await router.search({ query: arg || "Python 3.13 release notes", numResults: 3 }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return {
+          ok: true,
+          ms: Date.now() - start,
+          count: out.items.length,
+          preview: out.items.slice(0, 3).map((item) => `${item.title} — ${item.url}`).join("\n"),
+        };
+      }
+      if (kind === "serp") {
+        const out = await router.serp({ query: arg || "Python 3.13 release notes", gl: "us", hl: "en", num: 5 }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return {
+          ok: true,
+          ms: Date.now() - start,
+          count: out.organic.length,
+          preview: out.organic.slice(0, 5).map((item) => `#${item.position} ${item.title} — ${item.url}`).join("\n"),
+        };
+      }
+      const out = await router.fetchUrl({ url: arg || "https://example.com" }, { onlyEngine: id, onlyKeyId: keyId, signal });
+      return { ok: true, ms: Date.now() - start, chars: out.markdown.length, preview: out.markdown.slice(0, 400) };
+    } catch (err) {
+      const detail = err instanceof RouterError ? err.attempts.map((a) => a.error).filter(Boolean).join("; ") : "";
+      const message = err instanceof Error ? err.message : String(err);
+      return { ok: false, ms: Date.now() - start, error: detail || message };
+    }
+  };
+
+  const token = args.token ?? process.env.SEARCH2API_TOKEN ?? process.env.SEARCH_ROTATION_TOKEN ?? cfg.settings.token;
+  const host = args.host ?? "127.0.0.1";
+  const dashboardEnabled = !args["no-dashboard"];
+  const loopback = ["127.0.0.1", "localhost", "::1"].includes(host);
+  if (!loopback && !token) throw new Error("Remote bind requires --token or SEARCH2API_TOKEN");
+  const httpNeeded = dashboardEnabled || args.http;
+  const wantedPort = args.port !== undefined ? Number(args.port) : cfg.settings.port;
+  const basePort =
+    Number.isInteger(wantedPort) && wantedPort >= 1024 && wantedPort <= 65535
+      ? wantedPort
+      : cfg.settings.port;
+  const port = httpNeeded ? await findFreePort(basePort, host) : 0;
+
+  const browserHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+  const localOrigin = `http://${browserHost.includes(":") ? `[${browserHost}]` : browserHost}:${port}`;
+  const publicOrigin = args["public-origin"] ? new URL(args["public-origin"]) : new URL(localOrigin);
+  if (
+    !["http:", "https:"].includes(publicOrigin.protocol) ||
+    publicOrigin.username ||
+    publicOrigin.password ||
+    publicOrigin.search ||
+    publicOrigin.hash ||
+    publicOrigin.pathname !== "/"
+  ) {
+    throw new Error("--public-origin must be an HTTP(S) origin without path, credentials, or query");
+  }
+  const origin = publicOrigin.origin;
+  const additionalOrigins = [
+    localOrigin,
+    `http://127.0.0.1:${port}`,
+    `http://localhost:${port}`,
+  ];
+  const dashboardUrl = (): string | null => (dashboardEnabled ? `${origin}/` : null);
+  const app = new Hono();
+  const security = mountSecurity(app, { token, origin, additionalOrigins, dashboardEnabled });
+  const mcpDeps = {
+    router,
+    status,
+    month,
+    dashboardUrl,
+    getConfig,
+    saveConfig,
+    openDashboard: () => {
+      if (dashboardEnabled) openBrowser(security.browserUrl());
+    },
+  };
+
+  app.route(
+    "/",
+    buildWebApp({
+      configPath: store.file,
+      getConfig,
+      saveConfig,
+      adapters: ADAPTERS,
+      router,
+      status,
+      month,
+      testEngine,
+      historyList: (limit) => history.list(limit),
+      historyClear: () => history.clear(),
+    }),
+  );
+  mountMcpHttp(app, mcpDeps, security);
+
+  if (httpNeeded) {
+    const srv = serve({ fetch: app.fetch, port, hostname: host });
+    srv.on("error", (err: NodeJS.ErrnoException) => {
+      console.error(`[search2api] fatal: HTTP server on ${host}:${port} failed (${err.code ?? err.message})`);
+      process.exit(1);
+    });
+    if (dashboardEnabled) console.error(`[search2api] Dashboard: ${dashboardUrl()}`);
+  }
+
+  if (args.http) {
+    console.error(
+      `[search2api] v${VERSION} — REST: http://${host}:${port}/api/v1/{search,fetch,serp} | MCP: http://${host}:${port}/mcp` +
+        (token ? " (Bearer token required)" : ""),
+    );
+  } else {
+    const exit = () => process.exit(0);
+    process.stdin.on("end", exit);
+    process.stdin.on("close", exit);
+    process.stdin.on("error", exit);
+    const mcp = buildMcpServer(mcpDeps);
+    await mcp.connect(new StdioServerTransport());
+    console.error(
+      `[search2api] v${VERSION} — MCP stdio active.` +
+        (dashboardEnabled ? ` Dashboard: ${dashboardUrl()}` : ""),
+    );
+  }
+
+  if (args.open && dashboardEnabled) mcpDeps.openDashboard();
+}
+
+main().catch((err: unknown) => {
+  console.error(`[search2api] fatal: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
+  process.exit(1);
+});

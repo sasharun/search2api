@@ -1,0 +1,1754 @@
+"use strict";
+
+/* search2api — 现代中文聚合管理台（概览 / 路由编排 / 密钥池 / 调试台 / 历史 / 接入设置） */
+
+const $ = (s) => document.querySelector(s);
+
+const state = {
+  meta: null,
+  config: null,
+  status: [],
+  history: [],
+  route: "/",
+  activeKeyPlatform: "keenable",
+  testOutputs: {},       // { "search:keenable": { loading, ok, ms, text, error } }
+  keyTestOutputs: {},    // { keyId: { loading, ok, ms, text } }
+  balanceLoading: new Set(),
+  historyOpen: new Set(),
+  histFilter: { kind: "all", engine: "", q: "" },
+  research: {
+    data: null,
+    tab: "summary",      // "summary" | "recommended" | "excluded" | "unverified" | "sources"
+    q: "",
+    filter: "all",       // "all" | "no-card" | "monthly"
+    openRows: new Set(),
+  },
+  chat: {
+    mode: "search",      // "search" | "fetch" | "serp"
+    provider: "auto",
+    gl: "us",
+    hl: "en",
+    num: 10,
+    loading: false,
+    messages: [],
+  },
+  unauthorized: false,
+};
+
+const PAGE_META = {
+  "/": { title: "概览", desc: "Search / Fetch / SERP 三链路状态、密钥余额与本月统计" },
+  "/routing": { title: "路由编排", desc: "Search、Fetch、SERP 三个独立面板分别管理优先级与启停" },
+  "/keys": { title: "密钥池", desc: "查看各平台已挂载 Key、实时余额、冷却状态与独立出口代理" },
+  "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP" },
+  "/history": { title: "请求历史", desc: "查看最近 200 条调用记录、耗时与降级详情" },
+  "/research": { title: "选型调研", desc: "2026-12-14 实测汇总与免费联网搜索 API 对比库" },
+  "/guide": { title: "接入与设置", desc: "REST (/search, /fetch, /serp) · 薄客户端 · MCP 接入指南" },
+};
+
+/* ---------- 工具函数 ---------- */
+
+function esc(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function fmtMs(ms) {
+  if (!Number.isFinite(ms)) return "–";
+  return ms >= 1000 ? (ms / 1000).toFixed(2) + " s" : Math.round(ms) + " ms";
+}
+
+function fmtTime(ts) {
+  if (!ts) return "–";
+  try {
+    return new Date(ts).toLocaleString("zh-CN", { hour12: false, month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return String(ts);
+  }
+}
+
+function fmtCooldown(until) {
+  const sec = Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  if (sec <= 0) return "";
+  if (sec >= 60) return `${Math.floor(sec / 60)}分${sec % 60}秒`;
+  return `${sec}秒`;
+}
+
+function toast(kind, msg) {
+  const wrap = $("#toasts");
+  const el = document.createElement("div");
+  el.className = "toast " + kind;
+  el.innerHTML = `<span>${kind === "ok" ? "✅" : kind === "error" ? "❌" : "ℹ️"}</span><span>${esc(msg)}</span>`;
+  wrap.appendChild(el);
+  setTimeout(() => el.remove(), 3400);
+}
+
+function engineById(id) {
+  return state.status.find((e) => e.id === id);
+}
+
+function logoHtml(e) {
+  return `<img class="engine-logo" src="/engine-logos/${encodeURIComponent(e.id)}.png" alt="" onerror="this.style.display='none'">`;
+}
+
+/** 汇总某平台全部启用 Key 的总池子余额（忽略已停用 Key，多把同单位自动求和）。 */
+function summarizeEngineBalance(e) {
+  const enabledKeys = (e.keys || []).filter((k) => k.enabled !== false);
+  const withBal = enabledKeys.filter((k) => k.balance && k.balance.label);
+  if (!withBal.length) return "";
+  if (withBal.length === 1) return withBal[0].balance.label;
+
+  // Group numeric remaining balances by unit (USD / credits / searches / tokens)
+  const numeric = withBal.filter((k) => typeof k.balance.remaining === "number" && Number.isFinite(k.balance.remaining));
+  if (numeric.length > 0) {
+    const unit = numeric[0].balance.unit || "credits";
+    const sameUnit = numeric.filter((k) => (k.balance.unit || "credits") === unit);
+    const totalRem = sameUnit.reduce((sum, k) => sum + k.balance.remaining, 0);
+    const allHaveLimit = sameUnit.every((k) => typeof k.balance.limit === "number" && k.balance.limit > 0);
+    const totalLim = allHaveLimit ? sameUnit.reduce((sum, k) => sum + k.balance.limit, 0) : null;
+    if (unit === "USD") {
+      return totalLim !== null
+        ? `池总计剩 $${totalRem.toFixed(2)} / $${totalLim.toFixed(2)}`
+        : `池总计剩 $${totalRem.toFixed(2)}`;
+    }
+    return totalLim !== null
+      ? `池总计剩 ${totalRem.toLocaleString()} / ${totalLim.toLocaleString()} ${unit}`
+      : `池总计剩 ${totalRem.toLocaleString()} ${unit}`;
+  }
+
+  const okCount = withBal.filter((k) => k.balance.ok).length;
+  return `${okCount}/${enabledKeys.length} 把 Key 正常`;
+}
+
+/* ---------- 主题 ---------- */
+
+function initTheme() {
+  const saved = localStorage.getItem("wr_theme") || "dark";
+  setTheme(saved, false);
+}
+
+function setTheme(theme, persist = true) {
+  document.documentElement.dataset.theme = theme;
+  $("#theme-btn").textContent = theme === "dark" ? "☀️" : "🌙";
+  document.querySelector('meta[name="theme-color"]').setAttribute("content", theme === "dark" ? "#0b0f17" : "#f4f6fb");
+  if (persist) localStorage.setItem("wr_theme", theme);
+}
+
+/* ---------- API ---------- */
+
+async function api(url, opts = {}) {
+  const headers = { ...(opts.headers || {}) };
+  if (opts.body !== undefined) headers["content-type"] = "application/json";
+  const res = await fetch(url, {
+    method: opts.method || "GET",
+    headers,
+    credentials: "same-origin",
+    body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
+  });
+  if (res.status === 401) {
+    state.unauthorized = true;
+    $("#view").innerHTML = `<div class="card" style="max-width:420px;margin:60px auto;text-align:center"><h3>🔒 需要登录</h3><p class="muted">当前服务已开启 Token 保护。</p><a class="btn btn-primary" href="/login">前往登录</a></div>`;
+    throw new Error("unauthorized");
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+  return data;
+}
+
+async function refreshAll(silent = false) {
+  try {
+    const [meta, config, st, hist] = await Promise.all([
+      api("/api/meta"),
+      api("/api/config"),
+      api("/api/status"),
+      api("/api/history?limit=200"),
+    ]);
+    state.meta = meta;
+    state.config = config;
+    state.status = st.engines || [];
+    state.history = hist.entries || [];
+    $("#version").textContent = "v" + meta.version;
+    $("#configpath").textContent = meta.configPath;
+    $("#configpath").title = meta.configPath;
+    render();
+    if (!silent) toast("ok", "状态已刷新");
+  } catch (err) {
+    if (err.message !== "unauthorized") toast("error", "加载失败：" + err.message);
+  }
+}
+
+/* ---------- 路由 ---------- */
+
+function parseHash() {
+  const h = location.hash.replace(/^#/, "") || "/";
+  return PAGE_META[h] ? h : "/";
+}
+
+function setRoute(route) {
+  state.route = route;
+  document.querySelectorAll(".nav-item").forEach((el) => {
+    el.classList.toggle("active", el.dataset.route === route);
+  });
+  const meta = PAGE_META[route] || PAGE_META["/"];
+  $("#page-title").textContent = meta.title;
+  $("#page-desc").textContent = meta.desc;
+  render();
+}
+
+function render() {
+  if (state.unauthorized || !state.config) return;
+  const view = $("#view");
+  if (state.route === "/") view.innerHTML = renderOverview();
+  else if (state.route === "/routing") view.innerHTML = renderRouting();
+  else if (state.route === "/keys") view.innerHTML = renderKeys();
+  else if (state.route === "/chat") {
+    view.innerHTML = renderChat();
+    const box = $("#chat-messages");
+    if (box) box.scrollTop = box.scrollHeight;
+  } else if (state.route === "/history") view.innerHTML = renderHistory();
+  else if (state.route === "/research") {
+    if (!state.research.data) {
+      view.innerHTML = '<div class="card"><p class="muted" style="text-align:center;padding:30px 0">⏳ 正在加载调研数据...</p></div>';
+      loadResearchData();
+    } else {
+      view.innerHTML = renderResearch();
+    }
+  } else if (state.route === "/guide") view.innerHTML = renderGuide();
+}
+
+/* ---------- 辅助：当前生效链路 ---------- */
+
+function getSearchRows() {
+  return state.status
+    .filter((e) => (e.supportedCapabilities || e.capabilities || []).includes("search"))
+    .sort((a, b) => a.searchPosition - b.searchPosition);
+}
+
+function getFetchRows() {
+  const order = state.config.fetchOrder || [];
+  const idxOf = (id) => {
+    const i = order.indexOf(id);
+    return i >= 0 ? i : 999;
+  };
+  return state.status
+    .filter((e) => (e.supportedCapabilities || e.capabilities || []).includes("fetch"))
+    .sort((a, b) => idxOf(a.id) - idxOf(b.id));
+}
+
+function getSerpRows() {
+  const order = state.config.serpOrder || [];
+  const idxOf = (id) => {
+    const i = order.indexOf(id);
+    return i >= 0 ? i : 999;
+  };
+  return state.status
+    .filter((e) => (e.supportedCapabilities || e.capabilities || []).includes("serp"))
+    .sort((a, b) => idxOf(a.id) - idxOf(b.id));
+}
+
+function chainBarHtml() {
+  const sChain = getSearchRows().filter((e) => e.searchEligible);
+  const fChain = getFetchRows().filter((e) => e.fetchEligible);
+  const rChain = getSerpRows().filter((e) => e.serpEligible);
+  const renderNodes = (list, kind) =>
+    list.length
+      ? list
+          .map((e, i) => {
+            const extra = kind === "fetch" && e.id === "tavily" ? ` (${e.extrasPreview?.extractDepth || "advanced"})` : "";
+            return `<span class="chain-node">${logoHtml(e)}<span>${i + 1}. ${esc(e.label)}${esc(extra)}</span></span>`;
+          })
+          .join('<span class="chain-arrow">→</span>')
+      : '<span class="muted">当前无可用引擎，请前往「路由编排」或「密钥池」配置</span>';
+
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head" style="margin-bottom:10px">
+        <div>
+          <h2 class="card-title">当前生效链路 <span class="pill pill-muted">${state.config.settings.routingMode === "round-robin" ? "均衡轮询模式" : "严格优先级兜底"}</span></h2>
+        </div>
+        <a class="btn btn-sm" href="#/routing">调整顺序 →</a>
+      </div>
+      <div class="chain-box">
+        <div class="chain-line"><span class="pill pill-search">Search</span>${renderNodes(sChain, "search")}</div>
+        <div class="chain-line"><span class="pill pill-fetch">Fetch</span>${renderNodes(fChain, "fetch")}</div>
+        <div class="chain-line"><span class="pill pill-serp">SERP</span>${renderNodes(rChain, "serp")}</div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- 页面 1：概览 ---------- */
+
+function renderOverview() {
+  let totalSearch = 0, totalFetch = 0, totalSerp = 0, totalErr = 0, totalKeys = 0, activeKeys = 0;
+  for (const e of state.status) {
+    totalSearch += e.used?.search || 0;
+    totalFetch += e.used?.fetch || 0;
+    totalSerp += e.used?.serp || 0;
+    totalErr += e.used?.errors || 0;
+    totalKeys += e.keyCount || 0;
+    activeKeys += e.enabledKeyCount || 0;
+  }
+  const okHist = state.history.filter((h) => h.ok);
+  const avgMs = okHist.length ? Math.round(okHist.reduce((a, b) => a + (b.ms || 0), 0) / okHist.length) : 0;
+  const successRate = state.history.length ? Math.round((okHist.length / state.history.length) * 100) : 100;
+
+  const balanceItems = [];
+  for (const e of state.status) {
+    const sum = summarizeEngineBalance(e);
+    if (sum) balanceItems.push(`${e.label}: ${sum}`);
+  }
+
+  const featured = ["keenable", "exa", "tavily", "jina", "serper", "apify", "parallel", "firecrawl", "serpapi"];
+  const platformCards = state.status
+    .filter((e) => e.enabled || e.keyCount > 0 || featured.includes(e.id))
+    .map((e) => {
+      const bal = summarizeEngineBalance(e) || (e.keyCount === 0 && e.keyless === "ip" ? "免 Key 模式" : "未查询");
+      const cooledCount = (e.keys || []).filter((k) => k.cooledUntil > Date.now()).length;
+      const calls = (e.used?.search || 0) + (e.used?.fetch || 0) + (e.used?.serp || 0);
+      return `
+        <div class="route-row" style="justify-content:space-between">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0">
+            ${logoHtml(e)}
+            <div style="min-width:0">
+              <div class="route-name">
+                ${esc(e.label)}
+                ${e.searchEligible ? '<span class="pill pill-search">Search</span>' : ""}
+                ${e.fetchEligible ? '<span class="pill pill-fetch">Fetch</span>' : ""}
+                ${e.serpEligible ? '<span class="pill pill-serp">SERP</span>' : ""}
+                ${cooledCount > 0 ? `<span class="pill pill-warn">${cooledCount} 把冷却中</span>` : ""}
+              </div>
+              <div class="route-sub">
+                <span>密钥：${e.keyCount > 0 ? `${e.enabledKeyCount}/${e.keyCount} 把` : e.keyless === "ip" ? "免 Key 可用" : "未配置"}</span>
+                <span>·</span>
+                <span>余额：<strong>${esc(bal)}</strong></span>
+              </div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-shrink:0">
+            <span class="muted" style="font-size:12px">本月 ${calls} 次</span>
+            <button class="btn btn-sm" data-act="goto-keys" data-id="${esc(e.id)}">管理</button>
+          </div>
+        </div>
+      `;
+    })
+    .join("");
+
+  const recentRows = state.history.slice(0, 10).map((h) => `
+    <tr>
+      <td><span class="pill ${h.kind === "search" ? "pill-search" : h.kind === "fetch" ? "pill-fetch" : "pill-serp"}">${h.kind === "search" ? "Search" : h.kind === "fetch" ? "Fetch" : "SERP"}</span></td>
+      <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(h.input)}">${esc(h.input)}</td>
+      <td>${h.ok ? `<span class="pill pill-ok">${esc(h.engine)}</span>` : '<span class="pill pill-err">失败</span>'}</td>
+      <td class="mono">${fmtMs(h.ms)}</td>
+      <td class="muted" style="font-size:12px">${fmtTime(h.ts)}</td>
+    </tr>
+  `).join("");
+
+  return `
+    <div class="kpi-grid">
+      <div class="card">
+        <div class="kpi-label">本月成功调用</div>
+        <div class="kpi-val">${totalSearch + totalFetch + totalSerp}</div>
+        <div class="kpi-meta">Search ${totalSearch} · Fetch ${totalFetch} · SERP ${totalSerp} · 失败 ${totalErr}</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">近期成功率 / 平均耗时</div>
+        <div class="kpi-val">${successRate}% <span style="font-size:15px;font-weight:500;color:var(--text-2)">/ ${avgMs ? fmtMs(avgMs) : "–"}</span></div>
+        <div class="kpi-meta">基于最近 ${state.history.length} 条记录</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">已挂载密钥池</div>
+        <div class="kpi-val">${activeKeys} <span style="font-size:14px;font-weight:500;color:var(--text-3)">/ ${totalKeys} 把</span></div>
+        <div class="kpi-meta">支持单 Key 独立开关、冷却与代理</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">最新余额快照</div>
+        <div class="kpi-val" style="font-size:16px;line-height:1.45;margin-top:8px">${balanceItems.length ? esc(balanceItems[0]) : "点击右上角刷新"}</div>
+        <div class="kpi-meta">${balanceItems.length > 1 ? esc(balanceItems.slice(1).join(" · ")) : "支持 Keenable / Tavily 实时查询"}</div>
+      </div>
+    </div>
+
+    ${chainBarHtml()}
+
+    <div class="two-col">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">核心平台状态</h2>
+            <div class="card-sub">一眼查看各平台已挂 Key 数、余额与参与链路</div>
+          </div>
+          <a class="btn btn-sm" href="#/keys">全部密钥 →</a>
+        </div>
+        <div class="route-list">${platformCards}</div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">最近调用</h2>
+            <div class="card-sub">实时记录所有 REST / MCP / 调试台请求</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <a class="btn btn-sm btn-primary" href="#/chat">打开调试台</a>
+            <a class="btn btn-sm" href="#/history">全部</a>
+          </div>
+        </div>
+        ${state.history.length ? `<div class="table-wrap"><table><thead><tr><th>类型</th><th>输入</th><th>命中</th><th>耗时</th><th>时间</th></tr></thead><tbody>${recentRows}</tbody></table></div>` : '<p class="muted" style="text-align:center;padding:30px 0">暂无调用记录，去「调试台」试一下吧。</p>'}
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- 页面 2：路由编排（Search / Fetch / SERP 独立三面板） ---------- */
+
+function renderRouteRow(e, kind, idx, total) {
+  const enabled = kind === "search" ? e.searchEnabled : kind === "fetch" ? e.fetchEnabled : e.serpEnabled;
+  const available = kind === "search" ? e.searchAvailable : kind === "fetch" ? e.fetchAvailable : e.serpAvailable;
+  const eligible = kind === "search" ? e.searchEligible : kind === "fetch" ? e.fetchEligible : e.serpEligible;
+  const testKey = `${kind}:${e.id}`;
+  const tOut = state.testOutputs[testKey];
+  const bal = summarizeEngineBalance(e);
+
+  const statusTag = !available
+    ? '<span class="pill pill-warn">缺 Key</span>'
+    : eligible
+      ? '<span class="pill pill-ok">生效</span>'
+      : '<span class="pill pill-muted">关闭</span>';
+
+  const tavilyDepthSelect = kind === "fetch" && e.id === "tavily"
+    ? `<select class="btn-sm" data-act="tavily-depth" style="padding:2px 6px;font-size:11.5px" title="Tavily Extract 抓取深度">
+         <option value="advanced"${(e.extrasPreview?.extractDepth || "advanced") === "advanced" ? " selected" : ""}>advanced</option>
+         <option value="basic"${e.extrasPreview?.extractDepth === "basic" ? " selected" : ""}>basic</option>
+       </select>`
+    : "";
+
+  const testHtml = tOut
+    ? `<div class="test-inline">${tOut.loading ? '<span class="muted">⏳ 正在实测中...</span>' : tOut.ok ? `<span style="color:var(--green)">✓ 成功 (${fmtMs(tOut.ms)}) · ${esc(tOut.summary)}</span>${tOut.preview ? `<pre>${esc(tOut.preview)}</pre>` : ""}` : `<span style="color:var(--red)">✗ 失败 (${fmtMs(tOut.ms)})：${esc(tOut.error)}</span>`}</div>`
+    : "";
+
+  return `
+    <div>
+      <div class="route-row ${eligible ? "active-node" : "off"}">
+        <span class="rank-num">${idx + 1}</span>
+        ${logoHtml(e)}
+        <div class="route-info">
+          <div class="route-name">
+            <span>${esc(e.label)}</span>
+            ${statusTag}
+            ${tavilyDepthSelect}
+          </div>
+          <div class="route-sub">
+            <span>${e.keyCount > 0 ? `${e.enabledKeyCount} Key` : e.keyless === "ip" ? "免 Key" : "无 Key"}</span>
+            ${bal ? `<span>· ${esc(bal)}</span>` : ""}
+          </div>
+        </div>
+        <div class="route-actions">
+          <button class="btn btn-icon" data-act="route-move" data-kind="${kind}" data-id="${esc(e.id)}" data-dir="-1" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
+          <button class="btn btn-icon" data-act="route-move" data-kind="${kind}" data-id="${esc(e.id)}" data-dir="1" ${idx === total - 1 ? "disabled" : ""} title="下移">↓</button>
+          <button class="btn btn-sm" data-act="route-test" data-kind="${kind}" data-id="${esc(e.id)}" ${!available ? "disabled" : ""}>测</button>
+          <label class="switch" title="${enabled ? "关闭此能力" : "开启此能力"}">
+            <input type="checkbox" data-act="route-toggle" data-kind="${kind}" data-id="${esc(e.id)}" ${enabled ? "checked" : ""} ${!available && !enabled ? "disabled" : ""}>
+            <span class="slider"></span>
+          </label>
+        </div>
+      </div>
+      ${testHtml}
+    </div>
+  `;
+}
+
+function renderRouting() {
+  const sRows = getSearchRows();
+  const fRows = getFetchRows();
+  const rRows = getSerpRows();
+  const s = state.config.settings;
+
+  return `
+    ${chainBarHtml()}
+
+    <div class="card" style="margin-bottom:16px;padding:13px 18px">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap">
+        <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap">
+          <label style="font-weight:600;font-size:13px">调度策略：</label>
+          <select id="rt-mode">
+            <option value="priority"${s.routingMode !== "round-robin" ? " selected" : ""}>严格优先级（按面板顺序依次兜底 · 推荐）</option>
+            <option value="round-robin"${s.routingMode === "round-robin" ? " selected" : ""}>均衡轮询（每次请求轮换不同平台）</option>
+          </select>
+          <label style="font-size:13px;color:var(--text-2)">默认条数：</label>
+          <input id="rt-num" type="number" min="1" max="20" value="${s.defaultNumResults ?? 5}" style="width:64px">
+          <label style="font-size:13px;color:var(--text-2)">Search 超时(秒)：</label>
+          <input id="rt-to-search" type="number" min="5" max="300" value="${s.searchTimeoutSec ?? 20}" style="width:68px">
+          <label style="font-size:13px;color:var(--text-2)">Fetch 超时(秒)：</label>
+          <input id="rt-to-fetch" type="number" min="5" max="300" value="${s.fetchTimeoutSec ?? 45}" style="width:68px">
+          <label style="font-size:13px;color:var(--text-2)">SERP 超时(秒)：</label>
+          <input id="rt-to-serp" type="number" min="5" max="300" value="${s.serpTimeoutSec ?? 90}" style="width:68px">
+        </div>
+        <button class="btn btn-primary btn-sm" data-act="save-routing-settings">保存策略</button>
+      </div>
+    </div>
+
+    <div class="three-col">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-search">Search</span> AI 搜索面板</h2>
+            <div class="card-sub">面向 Agent 综合检索与长摘要</div>
+          </div>
+        </div>
+        <div class="route-list">
+          ${sRows.map((e, i) => renderRouteRow(e, "search", i, sRows.length)).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-fetch">Fetch</span> 抓取原文面板</h2>
+            <div class="card-sub">按 URL 提取完整正文 Markdown</div>
+          </div>
+        </div>
+        <div class="route-list">
+          ${fRows.map((e, i) => renderRouteRow(e, "fetch", i, fRows.length)).join("")}
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-serp">SERP</span> 引擎排名面板</h2>
+            <div class="card-sub">Google 原始自然排名、国家/语言与收录</div>
+          </div>
+        </div>
+        <div class="route-list">
+          ${rRows.map((e, i) => renderRouteRow(e, "serp", i, rRows.length)).join("")}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- 页面 3：密钥池（sub2api / CPA 风格账号表） ---------- */
+
+function renderKeys() {
+  const priorityIds = ["keenable", "tavily", "jina", "exa", "serper", "apify", "parallel", "firecrawl", "serpapi"];
+  const orderedIds = [...priorityIds, ...state.status.map((e) => e.id).filter((id) => !priorityIds.includes(id))];
+  const platforms = orderedIds.map((id) => engineById(id)).filter(Boolean);
+  if (!engineById(state.activeKeyPlatform) && platforms.length) {
+    state.activeKeyPlatform = platforms[0].id;
+  }
+  const cur = engineById(state.activeKeyPlatform);
+
+  const tabsHtml = platforms
+    .map((p) => {
+      const badge = p.keyCount > 0 ? `${p.enabledKeyCount}/${p.keyCount}` : p.keyless === "ip" ? "免Key" : "0";
+      return `<button class="tab-btn ${p.id === cur.id ? "active" : ""}" data-act="select-platform" data-id="${esc(p.id)}">${logoHtml(p)}<span>${esc(p.label)}</span><span class="tab-count">${badge}</span></button>`;
+    })
+    .join("");
+
+  const keys = cur.keys || [];
+  const rowsHtml = keys
+    .map((k) => {
+      const cooled = k.cooledUntil && k.cooledUntil > Date.now();
+      const statusHtml = !k.enabled
+        ? '<span class="status-dot dot-off"></span>已停用'
+        : cooled
+          ? `<span class="status-dot dot-warn"></span>冷却中 (${fmtCooldown(k.cooledUntil)}) ${k.cooldownReason ? `· ${esc(k.cooldownReason)}` : ""}`
+          : '<span class="status-dot dot-ok"></span>正常';
+
+      const balHtml = state.balanceLoading.has(k.id)
+        ? '<span class="muted">查询中...</span>'
+        : k.balance
+          ? `<div style="font-weight:600;color:${k.balance.ok ? "var(--green)" : "var(--red)"}">${esc(k.balance.label)}</div><div class="muted" style="font-size:11px">更新于 ${fmtTime(k.balance.checkedAt)}</div>`
+          : '<span class="muted">未查询</span>';
+
+      const proxyHtml = k.proxyUrlMasked
+        ? `<span class="mono" title="${esc(k.proxyUrlMasked)}">${esc(k.proxyUrlMasked)}</span>`
+        : '<span class="muted">直连</span>';
+
+      const kt = state.keyTestOutputs[k.id];
+      const ktHtml = kt
+        ? `<div style="font-size:11.5px;margin-top:4px;color:${kt.loading ? "var(--text-3)" : kt.ok ? "var(--green)" : "var(--red)"}">${kt.loading ? "测试中..." : kt.text}</div>`
+        : "";
+
+      return `
+        <tr>
+          <td>${statusHtml}</td>
+          <td>
+            <div style="font-weight:600">${esc(k.label)}</div>
+            <div class="mono muted">${esc(k.keyMasked)} ${k.baseUrl ? `<span class="pill pill-muted" style="font-size:10.5px;padding:1px 6px;margin-left:4px" title="自定义端点">${esc(k.baseUrl)}</span>` : ""}</div>
+            ${ktHtml}
+          </td>
+          <td>${balHtml}</td>
+          <td>${proxyHtml}</td>
+          <td>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+              ${cur.canCheckBalance ? `<button class="btn btn-sm" data-act="key-balance" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">查余额</button>` : ""}
+              <button class="btn btn-sm" data-act="key-test" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">测试</button>
+              <button class="btn btn-sm" data-act="key-edit" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">编辑</button>
+              ${cooled ? `<button class="btn btn-sm" data-act="key-unfreeze" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">解除冷却</button>` : ""}
+              <label class="switch" title="${k.enabled ? "停用此 Key" : "启用此 Key"}">
+                <input type="checkbox" data-act="key-toggle" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}" ${k.enabled ? "checked" : ""}>
+                <span class="slider"></span>
+              </label>
+              <button class="btn btn-sm btn-danger" data-act="key-delete" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">删除</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="tabs">${tabsHtml}</div>
+
+    <div class="card">
+      <div class="card-head">
+        <div style="display:flex;align-items:center;gap:10px">
+          ${logoHtml(cur)}
+          <div>
+            <h2 class="card-title">${esc(cur.label)} 密钥池 <span class="pill pill-muted">共 ${keys.length} 把 · ${cur.enabledKeyCount} 把启用</span></h2>
+            <div class="card-sub">${esc(cur.notes || "")} <a href="${esc(cur.signupUrl || cur.homepage)}" target="_blank" rel="noreferrer">获取 Key ↗</a></div>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${cur.canCheckBalance && keys.length ? `<button class="btn btn-sm" data-act="engine-balance" data-engine="${esc(cur.id)}">↻ 查询全部余额</button>` : ""}
+          <button class="btn btn-sm" data-act="engine-proxy" data-engine="${esc(cur.id)}">🌐 默认代理${cur.extrasPreview?.proxyUrl ? " (已配)" : ""}</button>
+          <button class="btn btn-primary btn-sm" data-act="open-add-key" data-engine="${esc(cur.id)}">+ 添加 / 批量导入 Key</button>
+        </div>
+      </div>
+
+      ${
+        keys.length
+          ? `<div class="table-wrap"><table><thead><tr><th>状态</th><th>备注 / 密钥</th><th>余额 / 额度</th><th>出口代理</th><th>操作</th></tr></thead><tbody>${rowsHtml}</tbody></table></div>`
+          : `<div style="text-align:center;padding:36px 16px;color:var(--text-2)">
+               <p style="margin:0 0 10px">${cur.keyless === "ip" ? `当前未添加 ${esc(cur.label)} Key，系统将自动使用免 Key 模式运行。` : `当前尚未添加 ${esc(cur.label)} 的 API Key。`}</p>
+               <button class="btn btn-primary btn-sm" data-act="open-add-key" data-engine="${esc(cur.id)}">+ 立即添加 Key</button>
+             </div>`
+      }
+    </div>
+  `;
+}
+
+/* ---------- 页面 4：Chat 调试台 ---------- */
+
+function renderChat() {
+  const c = state.chat;
+  const engines = c.mode === "search" ? getSearchRows() : c.mode === "fetch" ? getFetchRows() : getSerpRows();
+  const isAvail = (e) => (c.mode === "search" ? e.searchAvailable : c.mode === "fetch" ? e.fetchAvailable : e.serpAvailable);
+  const engineOpts = `<option value="auto"${c.provider === "auto" ? " selected" : ""}>✨ 自动链路（按优先级兜底）</option>` +
+    engines.map((e) => `<option value="${esc(e.id)}"${c.provider === e.id ? " selected" : ""}>指定：${esc(e.label)}${isAvail(e) ? "" : " (未配Key)"}</option>`).join("");
+
+  const serpControls = c.mode === "serp"
+    ? `<select id="chat-gl" title="国家/地区 gl">
+         ${[["us","🇺🇸 US"],["gb","🇬🇧 UK"],["de","🇩🇪 DE"],["jp","🇯🇵 JP"],["sg","🇸🇬 SG"],["hk","🇭🇰 HK"],["tw","🇹🇼 TW"],["cn","🇨🇳 CN"]].map(([v,l]) => `<option value="${v}"${c.gl === v ? " selected" : ""}>${l}</option>`).join("")}
+       </select>
+       <select id="chat-hl" title="语言 hl">
+         ${[["en","EN"],["zh-cn","简体中文"],["zh-tw","繁體中文"],["ja","日本語"],["de","DE"]].map(([v,l]) => `<option value="${v}"${c.hl === v ? " selected" : ""}>${l}</option>`).join("")}
+       </select>
+       <select id="chat-num" title="目标条数（>10 自动翻页拼接）">
+         ${[10, 20, 30, 50, 100].map((n) => `<option value="${n}"${(c.num || 10) === n ? " selected" : ""}>${n} 条${n === 10 ? " (默认)" : " (自动翻页)"}</option>`).join("")}
+       </select>`
+    : "";
+
+  const msgsHtml = c.messages.length
+    ? c.messages
+        .map((m) => {
+          if (m.role === "user") {
+            const modeLabel = m.mode === "search" ? "🔍 Search" : m.mode === "fetch" ? "📄 Fetch" : `📈 SERP (${m.gl || "us"}/${m.hl || "en"} · ${m.num || 10}条)`;
+            return `
+              <div class="msg-user">
+                <div class="msg-user-meta">
+                  <span>${modeLabel}</span>
+                  <span>·</span>
+                  <span>${m.provider === "auto" ? "自动链路" : "指定 " + esc(m.provider)}</span>
+                  <span>·</span>
+                  <span>${fmtTime(m.ts)}</span>
+                </div>
+                <div style="word-break:break-word">${esc(m.input)}</div>
+              </div>
+            `;
+          }
+          const failChips = (m.attempts || [])
+            .filter((a) => !a.ok)
+            .map((a) => `<span class="pill pill-warn" title="${esc(a.error || "")}">降级跳过 ${esc(a.engine)}</span>`)
+            .join("");
+          let body = "";
+          if (!m.ok) {
+            body = `<div style="color:var(--red);font-weight:500">请求失败：${esc(m.error)}</div>`;
+          } else if (m.mode === "search" || m.mode === "serp") {
+            const items = m.mode === "serp" ? m.organic || [] : m.items || [];
+            body = `<div class="search-results">${items
+              .map(
+                (it, idx) => `
+                  <div class="sr-item">
+                    <div class="sr-top">
+                      <div style="min-width:0;flex:1">
+                        <a class="sr-title" href="${esc(it.url)}" target="_blank" rel="noreferrer">${m.mode === "serp" ? `<span class="pill pill-serp" style="margin-right:6px">#${it.position ?? idx + 1}</span>` : `${idx + 1}. `}${esc(it.title)}</a>
+                        <span class="sr-url">${esc(it.url)}</span>
+                      </div>
+                      <button class="btn btn-sm" data-act="chat-fetch-url" data-url="${esc(it.url)}">📄 抓取全文</button>
+                    </div>
+                    ${it.snippet ? `<div class="sr-snippet">${esc(it.snippet)}</div>` : ""}
+                  </div>
+                `,
+              )
+              .join("")}</div>`;
+          } else {
+            const raw = m.rawMarkdown || m.markdown || "";
+            body = `
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+                <span class="muted" style="font-size:12px">共 ${raw.length.toLocaleString()} 字符</span>
+                <div style="display:flex;gap:6px">
+                  <button class="btn btn-sm" data-act="chat-toggle-expand" data-mid="${esc(m.id)}">${m.expanded ? "收起" : "展开全文"}</button>
+                  <button class="btn btn-sm" data-act="chat-copy-md" data-mid="${esc(m.id)}">复制 Markdown</button>
+                </div>
+              </div>
+              <pre class="fetch-md ${m.expanded ? "expanded" : ""}">${esc(raw)}</pre>
+            `;
+          }
+          const countPill =
+            m.ok && m.mode === "search"
+              ? `<span class="pill pill-muted">${(m.items || []).length} 条结果</span>`
+              : m.ok && m.mode === "serp"
+                ? `<span class="pill pill-muted">${(m.organic || []).length} 条排名${m.pagesFetched > 1 ? ` · 翻 ${m.pagesFetched} 页` : ""}${m.totalResults ? ` · 总收录约 ${Number(m.totalResults).toLocaleString()}` : ""}</span>`
+                : "";
+          return `
+            <div class="msg-bot">
+              <div class="msg-bot-head">
+                <div class="msg-meta-chips">
+                  ${m.ok ? `<span class="pill pill-ok">命中 ${esc(m.engine)}</span>` : '<span class="pill pill-err">全部失败</span>'}
+                  <span class="pill pill-muted">${fmtMs(m.ms)}</span>
+                  ${countPill}
+                  ${failChips}
+                </div>
+                <span class="muted" style="font-size:11.5px">${fmtTime(m.ts)}</span>
+              </div>
+              ${body}
+            </div>
+          `;
+        })
+        .join("")
+    : `
+      <div class="chat-empty">
+        <h3>交互式 Search / Fetch / SERP 调试台</h3>
+        <p>支持自动优先级兜底或手动指定任意引擎。搜出来的结果点「抓取全文」可直接一键转 Fetch。</p>
+        <div class="quick-chips">
+          <button class="quick-chip" data-act="chat-quick" data-mode="search" data-val="Python 3.13 release notes">🔍 Search：Python 3.13</button>
+          <button class="quick-chip" data-act="chat-quick" data-mode="serp" data-val="best cloudflare workers alternatives">📈 SERP：Google 排名测试</button>
+          <button class="quick-chip" data-act="chat-quick" data-mode="fetch" data-val="https://example.com">📄 Fetch：https://example.com</button>
+        </div>
+      </div>
+    `;
+
+  const placeholder =
+    c.mode === "search"
+      ? "输入 AI 搜索问题，例如：Debian 13 release notes..."
+      : c.mode === "serp"
+        ? "输入 SEO 关键词或 site:domain.com 查 Google 原始排名..."
+        : "输入要抓取全文的网址，例如：https://docs.keenable.ai/api-reference/fetch-post";
+
+  return `
+    <div class="chat-wrap">
+      <div class="chat-toolbar">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <div class="seg-group">
+            <button class="seg-btn ${c.mode === "search" ? "active" : ""}" data-act="chat-mode" data-mode="search">🔍 Search</button>
+            <button class="seg-btn ${c.mode === "fetch" ? "active" : ""}" data-act="chat-mode" data-mode="fetch">📄 Fetch</button>
+            <button class="seg-btn ${c.mode === "serp" ? "active" : ""}" data-act="chat-mode" data-mode="serp">📈 SERP</button>
+          </div>
+          <select id="chat-provider">${engineOpts}</select>
+          ${serpControls}
+        </div>
+        <button class="btn btn-sm btn-ghost" data-act="chat-clear">清空对话</button>
+      </div>
+
+      <div class="chat-messages" id="chat-messages">
+        ${msgsHtml}
+        ${c.loading ? '<div class="msg-bot"><span class="muted">⏳ 正在调度上游引擎请求中...</span></div>' : ""}
+      </div>
+
+      <form class="chat-input-bar" id="chat-form">
+        <input id="chat-input" type="text" autocomplete="off" placeholder="${placeholder}" ${c.loading ? "disabled" : ""}>
+        <button class="btn btn-primary" type="submit" ${c.loading ? "disabled" : ""}>${c.loading ? "执行中..." : "发送 ↵"}</button>
+      </form>
+    </div>
+  `;
+}
+
+/* ---------- 页面 5：请求历史 ---------- */
+
+function renderHistory() {
+  const f = state.histFilter;
+  const q = f.q.trim().toLowerCase();
+  const list = state.history.filter((h) => {
+    if (f.kind !== "all" && h.kind !== f.kind) return false;
+    if (f.engine && h.engine !== f.engine) return false;
+    if (q && !(h.input || "").toLowerCase().includes(q) && !(h.engine || "").toLowerCase().includes(q)) return false;
+    return true;
+  });
+
+  const engineOpts = `<option value="">全部平台</option>` + state.status.map((e) => `<option value="${esc(e.id)}"${f.engine === e.id ? " selected" : ""}>${esc(e.label)}</option>`).join("");
+
+  const itemsHtml = list
+    .map((h) => {
+      const open = state.historyOpen.has(h.ts);
+      const attemptsHtml = (h.attempts || [])
+        .map((a) => `<span class="pill ${a.ok ? "pill-ok" : "pill-err"}" title="${esc(a.error || "")}">${esc(a.engine)} (${fmtMs(a.ms)})${a.ok ? " ✓" : " ✗"}</span>`)
+        .join(" ");
+      let detail = "";
+      if (open) {
+        const preview = h.result?.markdown
+          ? `<pre class="fetch-md" style="max-height:240px;margin-top:8px">${esc(h.result.markdown.slice(0, 3000))}</pre>`
+          : (h.result?.items || h.result?.organic)?.length
+            ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">${(h.result.items || h.result.organic).map((it, i) => `<div>${h.kind === "serp" ? `<strong>#${it.position ?? i + 1}</strong> ` : ""}<a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.title)}</a> <span class="muted">(${esc(it.url)})</span></div>`).join("")}</div>`
+            : "";
+        detail = `
+          <div class="hist-body">
+            <div><strong>执行链路：</strong> ${attemptsHtml || '<span class="muted">无</span>'}</div>
+            ${h.error ? `<div style="color:var(--red);margin-top:6px"><strong>错误：</strong>${esc(h.error)}</div>` : ""}
+            ${preview}
+          </div>
+        `;
+      }
+      return `
+        <div class="hist-item">
+          <div class="hist-head" data-act="hist-toggle" data-ts="${esc(h.ts)}">
+            <span class="pill ${h.kind === "search" ? "pill-search" : h.kind === "fetch" ? "pill-fetch" : "pill-serp"}">${h.kind === "search" ? "Search" : h.kind === "fetch" ? "Fetch" : "SERP"}</span>
+            <span class="hist-input" title="${esc(h.input)}">${esc(h.input)}</span>
+            ${h.ok ? `<span class="pill pill-ok">${esc(h.engine)}</span>` : '<span class="pill pill-err">失败</span>'}
+            <span class="mono muted">${fmtMs(h.ms)}</span>
+            <span class="muted" style="font-size:12px">${fmtTime(h.ts)}</span>
+          </div>
+          ${detail}
+        </div>
+      `;
+    })
+    .join("");
+
+  return `
+    <div class="card">
+      <div class="filter-bar">
+        <div class="seg-group">
+          <button class="seg-btn ${f.kind === "all" ? "active" : ""}" data-act="hist-kind" data-kind="all">全部</button>
+          <button class="seg-btn ${f.kind === "search" ? "active" : ""}" data-act="hist-kind" data-kind="search">Search</button>
+          <button class="seg-btn ${f.kind === "fetch" ? "active" : ""}" data-act="hist-kind" data-kind="fetch">Fetch</button>
+          <button class="seg-btn ${f.kind === "serp" ? "active" : ""}" data-act="hist-kind" data-kind="serp">SERP</button>
+        </div>
+        <select id="hist-engine">${engineOpts}</select>
+        <input id="hist-q" type="text" placeholder="搜索关键词或 URL..." value="${esc(f.q)}" style="flex:1;min-width:180px">
+        <button class="btn btn-sm btn-danger" data-act="hist-clear">清空历史</button>
+      </div>
+      ${list.length ? itemsHtml : '<p class="muted" style="text-align:center;padding:32px 0">没有匹配的调用记录。</p>'}
+    </div>
+  `;
+}
+
+/* ---------- 页面 6：选型调研 ---------- */
+
+async function loadResearchData() {
+  try {
+    const res = await fetch("/research-data.json", { credentials: "same-origin" });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    state.research.data = await res.json();
+    if (state.route === "/research") render();
+  } catch (err) {
+    toast("error", "加载调研数据失败：" + err.message);
+  }
+}
+
+function renderResearch() {
+  const d = state.research.data;
+  const r = state.research;
+  const s = d.summary20261214;
+  const ex = d.excel20261209;
+
+  const subTabs = [
+    ["summary", "🎯 2026-12-14 实测汇总"],
+    ["recommended", `🏆 免费推荐榜 (${ex.recommended.length})`],
+    ["excluded", `🚫 剔除清单 (${ex.excluded.length})`],
+    ["unverified", `❓ 社区未核实 (${ex.unverified.length})`],
+    ["sources", `📚 评测说明与来源 (${ex.sources.length})`],
+  ]
+    .map(([id, label]) => `<button class="tab-btn ${r.tab === id ? "active" : ""}" data-act="research-tab" data-tab="${id}">${label}</button>`)
+    .join("");
+
+  let body = "";
+  if (r.tab === "summary") {
+    const recCards = s.recommendations
+      .map(
+        (it) => `
+          <div class="rec-card">
+            <div><span class="pill pill-${esc(it.badge)}">${esc(it.category)}</span></div>
+            <div class="rec-plan">${esc(it.plan)}</div>
+          </div>
+        `,
+      )
+      .join("");
+
+    const searchRows = s.searchBench.rows
+      .map(
+        (x) => `<tr><td><strong>${esc(x.platform)}</strong></td><td class="mono">${esc(x.latency)}</td><td><span class="stars">${esc(x.quality)}</span></td><td>${esc(x.freeTier)}</td></tr>`,
+      )
+      .join("");
+
+    const fetchRows = s.fetchBench.rows
+      .map(
+        (x) => `<tr><td><strong>${esc(x.platform)}</strong></td><td><strong>${esc(x.quality)}</strong></td><td>${esc(x.freeTier)}</td><td><span class="pill pill-ok">${esc(x.overall)}</span></td></tr>`,
+      )
+      .join("");
+
+    const serpRows = s.serpBench.rows
+      .map(
+        (x) => `<tr><td><strong>${esc(x.platform)}</strong></td><td class="mono">${esc(x.latency)}</td><td>${esc(x.fields)}</td><td>${esc(x.freeTier)}</td></tr>`,
+      )
+      .join("");
+
+    const fmtRows = s.formatCleanliness
+      .map(
+        (x) => `<tr><td><span class="stars">${esc(x.stars)}</span></td><td><strong>${esc(x.platforms)}</strong></td><td>${esc(x.desc)}</td></tr>`,
+      )
+      .join("");
+
+    body = `
+      <div class="notice-bar">⚠️ ${esc(s.disclaimer)}</div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">一、推荐组合（${esc(d.updatedAt)}）</h2>
+            <div class="card-sub">按 Search / Fetch / SERP 场景拆分的实测优选方案</div>
+          </div>
+          <a class="btn btn-sm btn-primary" href="#/routing">去路由编排 →</a>
+        </div>
+        <div class="rec-grid">${recCards}</div>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-search">二、Search</span> 搜索横评</h2>
+            <div class="card-sub">测试样本：${esc(s.searchBench.scope)}</div>
+          </div>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th>平台</th><th>延迟</th><th>质量</th><th>免费额度</th></tr></thead><tbody>${searchRows}</tbody></table></div>
+        <ul class="note-list">${s.searchBench.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-fetch">三、Fetch</span> 难页抓取横评</h2>
+            <div class="card-sub">测试样本：${esc(s.fetchBench.scope)}</div>
+          </div>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th>平台</th><th>质量分</th><th>免费额度</th><th>综合分</th></tr></thead><tbody>${fetchRows}</tbody></table></div>
+        <ul class="note-list">${s.fetchBench.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+      </div>
+
+      <div class="card" style="margin-bottom:16px">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title"><span class="pill pill-serp">四、SERP</span> 排名接口横评</h2>
+            <div class="card-sub">实时体检 vs 慢速深度 SEO 分析</div>
+          </div>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th>平台</th><th>延迟</th><th>返回字段</th><th>免费额度</th></tr></thead><tbody>${serpRows}</tbody></table></div>
+        <ul class="note-list">${s.serpBench.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">五、返回格式规整度</h2>
+            <div class="card-sub">面向程序解析与 LLM 消费的干净程度</div>
+          </div>
+        </div>
+        <div class="table-wrap"><table><thead><tr><th>星级</th><th>平台</th><th>特点与注意点</th></tr></thead><tbody>${fmtRows}</tbody></table></div>
+      </div>
+    `;
+  } else if (r.tab === "recommended") {
+    const q = r.q.trim().toLowerCase();
+    const list = ex.recommended.filter((row) => {
+      if (r.filter === "no-card" && (row["要绑卡?"] || "").includes("要")) return false;
+      if (r.filter === "monthly" && !(row["是否滚动/重置"] || "").includes("月")) return false;
+      if (q) {
+        const hay = Object.values(row).join(" ").toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const rowsHtml = list
+      .map((row) => {
+        const key = row["推荐排名"] + ":" + row["平台"];
+        const open = r.openRows.has(key);
+        const url = row["官网"];
+        return `
+          <tr class="row-click" data-act="research-toggle-row" data-rkey="${esc(key)}">
+            <td><span class="rank-num">${esc(row["推荐排名"])}</span></td>
+            <td>
+              <strong>${esc(row["平台"])}</strong>
+              ${url ? ` <a href="${esc(url)}" target="_blank" rel="noreferrer" onclick="event.stopPropagation()" style="font-size:11.5px">官网↗</a>` : ""}
+              <div class="muted" style="font-size:12px;margin-top:2px">${esc(row["适用场景"])}</div>
+            </td>
+            <td class="mono">${esc(row["中文质量(1-10)"])} / ${esc(row["英文质量(1-10)"])}</td>
+            <td>
+              <div><strong>${esc(row["约合每月次数"])}</strong></div>
+              <div class="muted" style="font-size:11.5px">${esc(row["是否滚动/重置"])}</div>
+            </td>
+            <td>${esc(row["要绑卡?"])}</td>
+            <td>${esc(row["超额后价格"] || "–")}</td>
+            <td style="font-size:12.5px;color:var(--text-2);max-width:260px">${esc(row["点评"])}</td>
+          </tr>
+          ${
+            open
+              ? `<tr class="detail-row"><td colspan="7">
+                   <div class="detail-grid">
+                     <div><strong>免费额度原文：</strong>${esc(row["免费额度（官网原话换算）"])}</div>
+                     <div><strong>注册门槛：</strong>${esc(row["注册门槛"])}</div>
+                     <div><strong>免费档限速：</strong>${esc(row["免费档限速"])}</div>
+                     <div><strong>返回内容 / 擅长：</strong>${esc(row["返回内容"])} · ${esc(row["擅长"])}</div>
+                     <div><strong>核实情况：</strong>${esc(row["核实情况"])}</div>
+                     <div><strong>评分依据｜置信度：</strong>${esc(row["评分依据｜置信度"])}</div>
+                   </div>
+                 </td></tr>`
+              : ""
+          }
+        `;
+      })
+      .join("");
+
+    body = `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">免费联网搜索 API 推荐榜（${esc(d.excelDate)} 官网核实）</h2>
+            <div class="card-sub">点击任意一行可展开查看免费额度原文、限速、核实状态与评分依据</div>
+          </div>
+        </div>
+        <div class="filter-bar">
+          <div class="seg-group">
+            <button class="seg-btn ${r.filter === "all" ? "active" : ""}" data-act="research-filter" data-filter="all">全部 (${ex.recommended.length})</button>
+            <button class="seg-btn ${r.filter === "no-card" ? "active" : ""}" data-act="research-filter" data-filter="no-card">不需绑卡</button>
+            <button class="seg-btn ${r.filter === "monthly" ? "active" : ""}" data-act="research-filter" data-filter="monthly">按月重置</button>
+          </div>
+          <input id="research-q" type="text" placeholder="搜索平台、场景、点评..." value="${esc(r.q)}" style="flex:1;min-width:200px">
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>#</th><th>平台与适用场景</th><th>中/英分</th><th>约合月额度</th><th>绑卡</th><th>超额价格</th><th>点评</th></tr></thead>
+            <tbody>${rowsHtml || '<tr><td colspan="7" class="muted" style="text-align:center;padding:24px">无匹配平台</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+    `;
+  } else if (r.tab === "excluded") {
+    const keys = ex.excluded.length ? Object.keys(ex.excluded[0]) : [];
+    const rowsHtml = ex.excluded
+      .map(
+        (row) => `<tr>${keys
+          .map((k) => {
+            const v = row[k] || "";
+            if (/^https?:\/\//.test(v)) return `<td><a href="${esc(v)}" target="_blank" rel="noreferrer">${esc(v)}</a></td>`;
+            return `<td>${k === keys[0] ? `<strong>${esc(v)}</strong>` : esc(v)}</td>`;
+          })
+          .join("")}</tr>`,
+      )
+      .join("");
+    body = `
+      <div class="card">
+        <div class="card-head">
+          <div><h2 class="card-title">剔除清单（${ex.excluded.length} 家）</h2><div class="card-sub">额度过少、一次性、无免费档、偏贵或即将下线的平台</div></div>
+        </div>
+        <div class="table-wrap"><table><thead><tr>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+      </div>
+    `;
+  } else if (r.tab === "unverified") {
+    const keys = ex.unverified.length ? Object.keys(ex.unverified[0]) : [];
+    const rowsHtml = ex.unverified
+      .map((row) => `<tr>${keys.map((k, idx) => `<td>${idx === 0 ? `<strong>${esc(row[k])}</strong>` : esc(row[k])}</td>`).join("")}</tr>`)
+      .join("");
+    body = `
+      <div class="card">
+        <div class="card-head">
+          <div><h2 class="card-title">社区说法未核实（${ex.unverified.length} 家）</h2><div class="card-sub">来自社区帖子提及，官网尚未核实，仅供参考</div></div>
+        </div>
+        <div class="table-wrap"><table><thead><tr>${keys.map((k) => `<th>${esc(k)}</th>`).join("")}</tr></thead><tbody>${rowsHtml}</tbody></table></div>
+      </div>
+    `;
+  } else {
+    const srcRows = ex.sources
+      .map((row) => {
+        const link = row["链接"] || "";
+        return `<tr><td><strong>${esc(row["来源"])}</strong></td><td>${esc(row["语言"])}</td><td>${/^https?:\/\//.test(link) ? `<a href="${esc(link)}" target="_blank" rel="noreferrer">${esc(link)}</a>` : esc(link)}</td></tr>`;
+      })
+      .join("");
+    body = `
+      <div class="stack">
+        <div class="card">
+          <div class="card-head"><div><h2 class="card-title">调研口径与说明（${esc(d.excelDate)}）</h2></div></div>
+          <ul class="note-list" style="margin-top:0">${ex.notes.map((n) => `<li>${esc(n)}</li>`).join("")}</ul>
+        </div>
+        <div class="card">
+          <div class="card-head"><div><h2 class="card-title">质量分第三方基准来源（${ex.sources.length} 份）</h2></div></div>
+          <div class="table-wrap"><table><thead><tr><th>来源</th><th>语言</th><th>链接</th></tr></thead><tbody>${srcRows}</tbody></table></div>
+        </div>
+      </div>
+    `;
+  }
+
+  return `<div class="tabs">${subTabs}</div>${body}`;
+}
+
+/* ---------- 页面 7：接入与设置 ---------- */
+
+function renderGuide() {
+  const origin = location.origin;
+  const s = state.config.settings;
+  const curlSearch = `curl -s ${origin}/api/v1/search \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer <你的TOKEN>" \\
+  -d '{"query":"Python 3.13 release notes","provider":"auto"}'`;
+  const curlFetch = `curl -s ${origin}/api/v1/fetch \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer <你的TOKEN>" \\
+  -d '{"url":"https://example.com","provider":"auto"}'`;
+  const curlSerp = `curl -s ${origin}/api/v1/serp \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer <你的TOKEN>" \\
+  -d '{"query":"cloudflare workers pricing","gl":"us","hl":"en","num":10,"provider":"auto"}'`;
+  const thinCli = `# 客户端只需配置这两行（~/.config/search2api.env）
+SEARCH2API_URL=${origin}
+SEARCH2API_TOKEN=<公网部署后填写>
+
+# 三种能力统一调用
+python3 client/search2api.py search "你的问题"
+python3 client/search2api.py fetch "https://example.com"
+python3 client/search2api.py serp "SEO关键词" --gl us --hl en --num 10`;
+
+  return `
+    <div class="stack">
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">统一 REST API 接入</h2>
+            <div class="card-sub">支持任意客户端、脚本、Hermes 或其他业务项目直接调用（本地免 Token 时可省略 Authorization 头）</div>
+          </div>
+        </div>
+        <strong>1. 搜索接口（POST /api/v1/search）</strong>
+        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlSearch)}">复制</button><pre>${esc(curlSearch)}</pre></div>
+        <strong>2. 抓取原文接口（POST /api/v1/fetch）</strong>
+        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlFetch)}">复制</button><pre>${esc(curlFetch)}</pre></div>
+        <strong>3. Google SERP 排名接口（POST /api/v1/serp）</strong>
+        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlSerp)}">复制</button><pre>${esc(curlSerp)}</pre></div>
+        <strong>4. 本地极简薄客户端（client/web.py）</strong>
+        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(thinCli)}">复制</button><pre>${esc(thinCli)}</pre></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">服务运行信息</h2>
+            <div class="card-sub">配置文件保存在本机，权限 0600，绝不向前端返回明文 Key</div>
+          </div>
+        </div>
+        <div class="route-list">
+          <div class="route-row"><strong>监听端口</strong><span class="mono" style="margin-left:auto">${s.port}</span></div>
+          <div class="route-row"><strong>Token 鉴权</strong><span class="pill ${s.tokenSet ? "pill-ok" : "pill-warn"}" style="margin-left:auto">${s.tokenSet ? "已开启" : "本地预览模式（免登录）"}</span></div>
+          <div class="route-row"><strong>MCP 端点</strong><span class="mono" style="margin-left:auto">${esc(origin)}/mcp</span></div>
+          <div class="route-row"><strong>配置文件路径</strong><span class="mono" style="margin-left:auto">${esc(state.meta?.configPath || "")}</span></div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+/* ---------- 弹窗：添加 Key / 编辑 Key / 默认代理 ---------- */
+
+function openModal(html) {
+  $("#modal-body").innerHTML = html;
+  $("#modal").hidden = false;
+}
+
+function closeModal() {
+  $("#modal").hidden = true;
+  $("#modal-body").innerHTML = "";
+}
+
+function openAddKeyModal(engineId) {
+  const e = engineById(engineId);
+  openModal(`
+    <h3>添加 ${esc(e.label)} API Key</h3>
+    <form id="modal-add-key" data-engine="${esc(engineId)}">
+      <div class="form-group">
+        <label>API Key（支持批量导入：每行一把或英文逗号分隔）</label>
+        <textarea name="keys" rows="4" required placeholder="粘贴 1 把或多把 Key，自动去重..."></textarea>
+      </div>
+      <div class="form-group">
+        <label>备注标签（可选）</label>
+        <input type="text" name="label" placeholder="如：主号 / 备用池">
+      </div>
+      <div class="form-group">
+        <label>独立出口代理（可选，留空直连）</label>
+        <input type="text" name="proxyUrl" placeholder="http://user:pass@host:port">
+        <div class="form-hint">仅当该账号需要独立 IP 隔离时填写；留空默认直连。</div>
+      </div>
+      <details class="advanced">
+        <summary>高级选项（一般无需填写）</summary>
+        <div class="form-group" style="margin-top:10px;margin-bottom:0">
+          <label>自定义端点 Base URL（仅对接第三方代理池时填写，如 https://tavily.gavinapp.cloud）</label>
+          <input type="text" name="baseUrl" placeholder="留空走官方地址">
+        </div>
+      </details>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-act="close-modal">取消</button>
+        <button type="submit" class="btn btn-primary">保存并导入</button>
+      </div>
+    </form>
+  `);
+}
+
+function openEditKeyModal(engineId, keyId) {
+  const e = engineById(engineId);
+  const k = (e?.keys || []).find((x) => x.id === keyId);
+  if (!k) return;
+  openModal(`
+    <h3>编辑 Key · ${esc(e.label)} (${esc(k.keyMasked)})</h3>
+    <form id="modal-edit-key" data-engine="${esc(engineId)}" data-keyid="${esc(keyId)}">
+      <div class="form-group">
+        <label>备注标签</label>
+        <input type="text" name="label" value="${esc(k.label)}">
+      </div>
+      <div class="form-group">
+        <label>独立出口代理（留空表示直连，填新地址覆盖）</label>
+        <input type="text" name="proxyUrl" placeholder="${k.proxyUrlMasked ? "当前：" + esc(k.proxyUrlMasked) + "（留空保持不变，填 clear 清除）" : "http://user:pass@host:port"}">
+        <div class="form-hint">若想清除已配代理，输入 <code>clear</code> 后保存。</div>
+      </div>
+      <details class="advanced" ${k.baseUrl ? "open" : ""}>
+        <summary>高级选项：自定义端点</summary>
+        <div class="form-group" style="margin-top:10px;margin-bottom:0">
+          <label>Base URL（留空走官方地址）</label>
+          <input type="text" name="baseUrl" value="${esc(k.baseUrl || "")}" placeholder="如 https://tavily.gavinapp.cloud">
+        </div>
+      </details>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-act="close-modal">取消</button>
+        <button type="submit" class="btn btn-primary">保存修改</button>
+      </div>
+    </form>
+  `);
+}
+
+function openEngineProxyModal(engineId) {
+  const e = engineById(engineId);
+  openModal(`
+    <h3>设置 ${esc(e.label)} 默认出口代理</h3>
+    <form id="modal-engine-proxy" data-engine="${esc(engineId)}">
+      <div class="form-group">
+        <label>默认代理地址（对免 Key 入口和未单独设代理的 Key 生效）</label>
+        <input type="text" name="proxyUrl" placeholder="${e.extrasPreview?.proxyUrl ? "当前：" + esc(e.extrasPreview.proxyUrl) : "http://user:pass@host:port"}">
+        <div class="form-hint">留空直接保存即可清除默认代理、恢复直连。</div>
+      </div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-act="close-modal">取消</button>
+        <button type="submit" class="btn btn-primary">保存</button>
+      </div>
+    </form>
+  `);
+}
+
+/* ---------- 交互事件 ---------- */
+
+async function runChatRequest(mode, provider, input) {
+  const text = input.trim();
+  if (!text || state.chat.loading) return;
+  const now = new Date().toISOString();
+  const gl = state.chat.gl || "us";
+  const hl = state.chat.hl || "en";
+  const num = state.chat.num || 10;
+  state.chat.messages.push({ id: "u_" + Date.now(), role: "user", mode, provider, gl, hl, num, input: text, ts: now });
+  state.chat.loading = true;
+  render();
+  try {
+    const ep = mode === "search" ? "/api/v1/search" : mode === "fetch" ? "/api/v1/fetch" : "/api/v1/serp";
+    const payload =
+      mode === "search"
+        ? { query: text, provider }
+        : mode === "fetch"
+          ? { url: text, provider }
+          : { query: text, gl, hl, num, provider };
+    const res = await fetch(ep, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      credentials: "same-origin",
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({ ok: false, error: `HTTP ${res.status}` }));
+    state.chat.messages.push({
+      id: "b_" + Date.now(),
+      role: "bot",
+      mode,
+      provider,
+      input: text,
+      ts: new Date().toISOString(),
+      ok: Boolean(data.ok),
+      engine: data.engine || null,
+      ms: data.ms || 0,
+      items: data.items || [],
+      organic: data.organic || [],
+      pagesFetched: data.pagesFetched || 1,
+      totalResults: data.totalResults ?? null,
+      markdown: data.markdown || "",
+      rawMarkdown: data.rawMarkdown || data.markdown || "",
+      attempts: data.attempts || [],
+      error: data.error || "",
+      expanded: false,
+    });
+  } catch (err) {
+    state.chat.messages.push({
+      id: "b_" + Date.now(),
+      role: "bot",
+      mode,
+      provider,
+      input: text,
+      ts: new Date().toISOString(),
+      ok: false,
+      ms: 0,
+      error: err.message,
+      attempts: [],
+    });
+  } finally {
+    state.chat.loading = false;
+    await refreshAll(true);
+  }
+}
+
+document.addEventListener("click", async (ev) => {
+  const actEl = ev.target.closest("[data-act]");
+  if (!actEl) {
+    if (ev.target === $("#modal")) closeModal();
+    return;
+  }
+  const act = actEl.dataset.act;
+
+  if (act === "close-modal") { closeModal(); return; }
+
+  if (act === "goto-keys") {
+    state.activeKeyPlatform = actEl.dataset.id;
+    location.hash = "#/keys";
+    return;
+  }
+
+  if (act === "select-platform") {
+    state.activeKeyPlatform = actEl.dataset.id;
+    render();
+    return;
+  }
+
+  if (act === "route-move") {
+    const kind = actEl.dataset.kind;
+    const id = actEl.dataset.id;
+    const dir = Number(actEl.dataset.dir);
+    const list = (kind === "search" ? getSearchRows() : kind === "fetch" ? getFetchRows() : getSerpRows()).map((e) => e.id);
+    const i = list.indexOf(id);
+    const j = i + dir;
+    if (i < 0 || j < 0 || j >= list.length) return;
+    [list[i], list[j]] = [list[j], list[i]];
+    const body = kind === "search" ? { searchOrder: list } : kind === "fetch" ? { fetchOrder: list } : { serpOrder: list };
+    const label = kind === "search" ? "Search" : kind === "fetch" ? "Fetch" : "SERP";
+    try {
+      await api("/api/routing", { method: "PUT", body });
+      await refreshAll(true);
+      toast("ok", `${label} 顺序已更新`);
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+
+  if (act === "route-test") {
+    const kind = actEl.dataset.kind;
+    const id = actEl.dataset.id;
+    const k = `${kind}:${id}`;
+    state.testOutputs[k] = { loading: true };
+    render();
+    try {
+      const r = await api("/api/test", { method: "POST", body: { id, kind } });
+      state.testOutputs[k] = {
+        loading: false,
+        ok: r.ok,
+        ms: r.ms,
+        summary: kind === "fetch" ? `抓取 ${r.chars} 字符` : kind === "serp" ? `返回 ${r.count} 条排名` : `返回 ${r.count} 条结果`,
+        preview: r.preview,
+        error: r.error,
+      };
+      await refreshAll(true);
+    } catch (err) {
+      state.testOutputs[k] = { loading: false, ok: false, ms: 0, error: err.message };
+      render();
+    }
+    return;
+  }
+
+  if (act === "save-routing-settings") {
+    const routingMode = $("#rt-mode").value;
+    const defaultNumResults = Number($("#rt-num").value);
+    const searchTimeoutSec = Number($("#rt-to-search").value);
+    const fetchTimeoutSec = Number($("#rt-to-fetch").value);
+    const serpTimeoutSec = Number($("#rt-to-serp").value);
+    try {
+      await api("/api/settings", {
+        method: "PUT",
+        body: { routingMode, defaultNumResults, searchTimeoutSec, fetchTimeoutSec, serpTimeoutSec },
+      });
+      await refreshAll(true);
+      toast("ok", "调度策略与超时已保存");
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+
+  if (act === "open-add-key") { openAddKeyModal(actEl.dataset.engine); return; }
+  if (act === "key-edit") { openEditKeyModal(actEl.dataset.engine, actEl.dataset.keyid); return; }
+  if (act === "engine-proxy") { openEngineProxyModal(actEl.dataset.engine); return; }
+
+  if (act === "key-delete") {
+    if (!confirm("确认删除这把 API Key 吗？")) return;
+    try {
+      await api(`/api/keys/${encodeURIComponent(actEl.dataset.engine)}/${encodeURIComponent(actEl.dataset.keyid)}`, { method: "DELETE" });
+      await refreshAll(true);
+      toast("ok", "已删除 Key");
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+
+  if (act === "key-unfreeze") {
+    try {
+      await api(`/api/keys/${encodeURIComponent(actEl.dataset.engine)}/${encodeURIComponent(actEl.dataset.keyid)}`, {
+        method: "PATCH",
+        body: { clearCooldown: true },
+      });
+      await refreshAll(true);
+      toast("ok", "已解除冷却");
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+
+  if (act === "key-test") {
+    const eng = actEl.dataset.engine;
+    const keyId = actEl.dataset.keyid;
+    state.keyTestOutputs[keyId] = { loading: true };
+    render();
+    try {
+      const kind = eng === "tavily" ? "fetch" : ["serper", "serpapi", "apify"].includes(eng) ? "serp" : "search";
+      const r = await api(`/api/keys/${encodeURIComponent(eng)}/${encodeURIComponent(keyId)}/test`, {
+        method: "POST",
+        body: { kind },
+      });
+      state.keyTestOutputs[keyId] = {
+        loading: false,
+        ok: r.ok,
+        text: r.ok ? `✓ 测试通过 (${fmtMs(r.ms)})` : `✗ 失败：${r.error}`,
+      };
+      await refreshAll(true);
+    } catch (err) {
+      state.keyTestOutputs[keyId] = { loading: false, ok: false, text: `✗ ${err.message}` };
+      render();
+    }
+    return;
+  }
+
+  if (act === "key-balance") {
+    const eng = actEl.dataset.engine;
+    const keyId = actEl.dataset.keyid;
+    state.balanceLoading.add(keyId);
+    render();
+    try {
+      await api(`/api/keys/${encodeURIComponent(eng)}/balance`, { method: "POST", body: { keyId } });
+      await refreshAll(true);
+      toast("ok", "余额已更新");
+    } catch (err) {
+      toast("error", err.message);
+    } finally {
+      state.balanceLoading.delete(keyId);
+      render();
+    }
+    return;
+  }
+
+  if (act === "engine-balance") {
+    const eng = actEl.dataset.engine;
+    const cur = engineById(eng);
+    (cur?.keys || []).forEach((k) => state.balanceLoading.add(k.id));
+    render();
+    try {
+      await api(`/api/keys/${encodeURIComponent(eng)}/balance`, { method: "POST", body: {} });
+      await refreshAll(true);
+      toast("ok", `${cur?.label || eng} 余额已更新`);
+    } catch (err) {
+      toast("error", err.message);
+    } finally {
+      (cur?.keys || []).forEach((k) => state.balanceLoading.delete(k.id));
+      render();
+    }
+    return;
+  }
+
+  // Chat actions
+  if (act === "chat-mode") {
+    state.chat.mode = actEl.dataset.mode;
+    state.chat.provider = "auto";
+    render();
+    return;
+  }
+  if (act === "chat-clear") {
+    state.chat.messages = [];
+    render();
+    return;
+  }
+  if (act === "chat-quick") {
+    state.chat.mode = actEl.dataset.mode;
+    state.chat.provider = "auto";
+    await runChatRequest(actEl.dataset.mode, "auto", actEl.dataset.val);
+    return;
+  }
+  if (act === "chat-fetch-url") {
+    await runChatRequest("fetch", "auto", actEl.dataset.url);
+    return;
+  }
+  if (act === "chat-toggle-expand") {
+    const msg = state.chat.messages.find((m) => m.id === actEl.dataset.mid);
+    if (msg) { msg.expanded = !msg.expanded; render(); }
+    return;
+  }
+  if (act === "chat-copy-md") {
+    const msg = state.chat.messages.find((m) => m.id === actEl.dataset.mid);
+    if (msg) {
+      await navigator.clipboard.writeText(msg.rawMarkdown || msg.markdown || "");
+      toast("ok", "Markdown 已复制");
+    }
+    return;
+  }
+
+  // History actions
+  if (act === "hist-kind") { state.histFilter.kind = actEl.dataset.kind; render(); return; }
+  if (act === "hist-toggle") {
+    const ts = actEl.dataset.ts;
+    if (state.historyOpen.has(ts)) state.historyOpen.delete(ts);
+    else state.historyOpen.add(ts);
+    render();
+    return;
+  }
+  if (act === "hist-clear") {
+    if (!confirm("确认清空全部历史记录吗？")) return;
+    await api("/api/history", { method: "DELETE" });
+    state.history = [];
+    render();
+    toast("ok", "历史已清空");
+    return;
+  }
+
+  if (act === "research-tab") { state.research.tab = actEl.dataset.tab; render(); return; }
+  if (act === "research-filter") { state.research.filter = actEl.dataset.filter; render(); return; }
+  if (act === "research-toggle-row") {
+    const k = actEl.dataset.rkey;
+    if (state.research.openRows.has(k)) state.research.openRows.delete(k);
+    else state.research.openRows.add(k);
+    render();
+    return;
+  }
+
+  if (act === "copy-text") {
+    await navigator.clipboard.writeText(actEl.dataset.text || "");
+    toast("ok", "已复制到剪贴板");
+  }
+});
+
+document.addEventListener("change", async (ev) => {
+  const el = ev.target;
+  if (el.id === "chat-provider") {
+    state.chat.provider = el.value;
+    return;
+  }
+  if (el.id === "chat-gl") {
+    state.chat.gl = el.value;
+    return;
+  }
+  if (el.id === "chat-hl") {
+    state.chat.hl = el.value;
+    return;
+  }
+  if (el.id === "chat-num") {
+    state.chat.num = Number(el.value) || 10;
+    return;
+  }
+  if (el.id === "hist-engine") {
+    state.histFilter.engine = el.value;
+    render();
+    return;
+  }
+  if (el.dataset.act === "route-toggle") {
+    const kind = el.dataset.kind;
+    const id = el.dataset.id;
+    const enabled = el.checked;
+    try {
+      await api("/api/routing", { method: "PUT", body: { toggle: { id, kind, enabled } } });
+      await refreshAll(true);
+      const label = kind === "search" ? "Search" : kind === "fetch" ? "Fetch" : "SERP";
+      toast("ok", `${id} 的 ${label} 已${enabled ? "开启" : "关闭"}`);
+    } catch (err) {
+      el.checked = !enabled;
+      toast("error", err.message);
+    }
+    return;
+  }
+  if (el.dataset.act === "tavily-depth") {
+    try {
+      await api("/api/routing", { method: "PUT", body: { extra: { id: "tavily", key: "extractDepth", value: el.value } } });
+      await refreshAll(true);
+      toast("ok", `Tavily Extract 已切为 ${el.value}`);
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+  if (el.dataset.act === "key-toggle") {
+    const eng = el.dataset.engine;
+    const keyId = el.dataset.keyid;
+    const enabled = el.checked;
+    try {
+      await api(`/api/keys/${encodeURIComponent(eng)}/${encodeURIComponent(keyId)}`, {
+        method: "PATCH",
+        body: { enabled },
+      });
+      await refreshAll(true);
+      toast("ok", enabled ? "Key 已启用" : "Key 已停用");
+    } catch (err) {
+      el.checked = !enabled;
+      toast("error", err.message);
+    }
+  }
+});
+
+document.addEventListener("input", (ev) => {
+  if (ev.target.id === "hist-q") {
+    state.histFilter.q = ev.target.value;
+    render();
+  } else if (ev.target.id === "research-q") {
+    state.research.q = ev.target.value;
+    render();
+  }
+});
+
+document.addEventListener("submit", async (ev) => {
+  const form = ev.target;
+  if (form.id === "chat-form") {
+    ev.preventDefault();
+    const input = $("#chat-input");
+    const val = input.value;
+    input.value = "";
+    await runChatRequest(state.chat.mode, state.chat.provider, val);
+    return;
+  }
+  if (form.id === "modal-add-key") {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    try {
+      const r = await api(`/api/keys/${encodeURIComponent(form.dataset.engine)}`, {
+        method: "POST",
+        body: {
+          keys: String(fd.get("keys") || ""),
+          label: String(fd.get("label") || ""),
+          proxyUrl: String(fd.get("proxyUrl") || ""),
+          baseUrl: String(fd.get("baseUrl") || ""),
+        },
+      });
+      closeModal();
+      await refreshAll(true);
+      toast("ok", `成功导入 ${r.added} 把 Key` + (r.skipped ? `（跳过重复 ${r.skipped} 把）` : ""));
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+  if (form.id === "modal-edit-key") {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const body = {
+      label: String(fd.get("label") || ""),
+      baseUrl: String(fd.get("baseUrl") || ""),
+    };
+    const proxy = String(fd.get("proxyUrl") || "").trim();
+    if (proxy.toLowerCase() === "clear") body.proxyUrl = "";
+    else if (proxy) body.proxyUrl = proxy;
+    try {
+      await api(`/api/keys/${encodeURIComponent(form.dataset.engine)}/${encodeURIComponent(form.dataset.keyid)}`, {
+        method: "PATCH",
+        body,
+      });
+      closeModal();
+      await refreshAll(true);
+      toast("ok", "Key 配置已更新");
+    } catch (err) {
+      toast("error", err.message);
+    }
+    return;
+  }
+  if (form.id === "modal-engine-proxy") {
+    ev.preventDefault();
+    const fd = new FormData(form);
+    const proxy = String(fd.get("proxyUrl") || "").trim();
+    try {
+      await api("/api/routing", {
+        method: "PUT",
+        body: { extra: { id: form.dataset.engine, key: "proxyUrl", value: proxy || null } },
+      });
+      closeModal();
+      await refreshAll(true);
+      toast("ok", proxy ? "默认出口代理已保存" : "已清除默认代理（恢复直连）");
+    } catch (err) {
+      toast("error", err.message);
+    }
+  }
+});
+
+/* ---------- 顶栏按钮与启动 ---------- */
+
+$("#theme-btn").addEventListener("click", () => {
+  setTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+});
+
+$("#btn-refresh-all").addEventListener("click", () => refreshAll(false));
+
+$("#btn-refresh-balance").addEventListener("click", async () => {
+  const btn = $("#btn-refresh-balance");
+  btn.disabled = true;
+  btn.textContent = "↻ 查询中...";
+  try {
+    await api("/api/balance/refresh", { method: "POST", body: {} });
+    await refreshAll(true);
+    toast("ok", "余额快照已刷新");
+  } catch (err) {
+    toast("error", err.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "↻ 刷新余额";
+  }
+});
+
+window.addEventListener("hashchange", () => setRoute(parseHash()));
+
+initTheme();
+state.route = parseHash();
+document.querySelectorAll(".nav-item").forEach((el) => el.classList.toggle("active", el.dataset.route === state.route));
+const initMeta = PAGE_META[state.route] || PAGE_META["/"];
+$("#page-title").textContent = initMeta.title;
+$("#page-desc").textContent = initMeta.desc;
+refreshAll(true);
