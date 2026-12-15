@@ -2,7 +2,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import type { EngineContext } from "../types.js";
 import { VERSION } from "../version.js";
-import { getProxyDispatcher } from "./base.js";
+import { getProxyDispatcher, proxiedFetch } from "./base.js";
 
 export async function withHostedMcp<T>(
   endpoint: string,
@@ -21,7 +21,7 @@ export async function withHostedMcp<T>(
       const signals = [signal, init?.signal, inputSignal].filter((s): s is AbortSignal => Boolean(s));
       const fetchInit: RequestInit & { dispatcher?: unknown } = { ...init, signal: AbortSignal.any(signals) };
       if (dispatcher) fetchInit.dispatcher = dispatcher;
-      return fetch(input, fetchInit);
+      return dispatcher ? proxiedFetch(input as any, fetchInit) : fetch(input, fetchInit);
     },
   });
   try {

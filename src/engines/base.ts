@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { ProxyAgent } from "undici";
+import { ProxyAgent, fetch as undiciFetch } from "undici";
 import type { EngineContext, KeyEntry } from "../types.js";
 import { VERSION } from "../version.js";
 
@@ -84,6 +84,9 @@ export function validateProxyUrl(proxyUrl?: string): string | undefined {
   return clean;
 }
 
+export const proxiedFetch = (url: string | URL, init: any): Promise<Response> =>
+  undiciFetch(url, init) as unknown as Promise<Response>;
+
 export function getProxyDispatcher(proxyUrl?: string): ProxyAgent | undefined {
   const clean = validateProxyUrl(proxyUrl);
   if (!clean) return undefined;
@@ -116,7 +119,9 @@ export async function httpText(url: string, init: RequestInit = {}, opts: HttpOp
   const dispatcher = getProxyDispatcher(opts.proxyUrl);
   const fetchInit: RequestInit & { dispatcher?: unknown } = { ...init, signal, headers };
   if (dispatcher) fetchInit.dispatcher = dispatcher;
-  const res = await fetch(url, fetchInit);
+  // Node's bundled fetch rejects dispatchers from the npm undici package ("invalid onRequestStart method"),
+  // so proxied requests must go through undici's own fetch.
+  const res = dispatcher ? ((await undiciFetch(url, fetchInit as any)) as unknown as Response) : await fetch(url, fetchInit);
   const body = await res.text();
   if (!res.ok) throw new HttpError(res.status, body, url, res.headers.get("retry-after"));
   return body;
