@@ -522,6 +522,9 @@ export function buildWebApp(deps: WebDeps) {
     if (idx < 0) return c.json({ error: "找不到对应 Key" }, 404);
     const [removed] = eng.keys.splice(idx, 1);
     clearKeyCooldown(engineId, removed.key);
+    // apiKey is a derived mirror of keys; drop it so syncEngineKeys does not
+    // resurrect the deleted key through its legacy apiKey branch when keys is empty.
+    eng.apiKey = undefined;
     syncEngineKeys(eng);
     deps.saveConfig(next);
     return c.json({ ok: true });
