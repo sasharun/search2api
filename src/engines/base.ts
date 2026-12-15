@@ -481,6 +481,30 @@ export function optionalCap(n: number | undefined): number | undefined {
 }
 
 /**
+ * Dedupe key for a URL (not the URL returned to callers). Inspired by
+ * wigolo canonical-url / yoits9090/alexandria: ignores fragment, tracking params
+ * (utm_*, fbclid, gclid, ...), `www.`, default ports, http-vs-https, trailing slash and
+ * query-param order. Other params are kept since they may identify different pages.
+ */
+export function normalizeUrlKey(raw: string): string {
+  let u: URL;
+  try {
+    u = new URL(raw);
+  } catch {
+    return raw;
+  }
+  if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
+  const host = u.hostname.toLowerCase().replace(/^www\./, "");
+  const port = u.port && u.port !== "80" && u.port !== "443" ? ":" + u.port : "";
+  const tracking = /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|ref_src|_hsenc|_hsmi|yclid)$/i;
+  const params = [...u.searchParams.entries()].filter(([k]) => !tracking.test(k));
+  params.sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1));
+  const q = params.length ? "?" + params.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&") : "";
+  const path = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, "") : u.pathname;
+  return host + port + path + q;
+}
+
+/**
  * Collect up to `targetNum` (1..100) SERP organic items across multiple pages,
  * deduplicating by URL and re-indexing global `position` starting from 1.
  * For `targetNum <= 10`, fetches strictly 1 page to avoid extra credit spend;
@@ -524,8 +548,10 @@ export async function collectPaginatedSerp(
     let added = 0;
     for (const item of res.organic || []) {
       const url = (item.url || "").trim();
-      if (!url || seen.has(url)) continue;
-      seen.add(url);
+      if (!url) continue;
+      const key = normalizeUrlKey(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
       combined.push({
         position: combined.length + 1,
         title: item.title || url,
