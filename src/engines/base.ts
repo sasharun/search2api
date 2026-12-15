@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 import { ProxyAgent, fetch as undiciFetch } from "undici";
 import type { EngineContext, KeyEntry } from "../types.js";
@@ -256,6 +257,16 @@ export function getKeyLoad(engineId: string, key: string): { inFlight: number; t
   return { inFlight: b.inFlight, tokens: rps ? Math.round(b.tokens * 100) / 100 : null, rps: rps ?? null };
 }
 
+
+// ---- Sticky key scope: one logical request (e.g. paginated SERP num=100) stays on one key/egress ----
+const stickyScope = new AsyncLocalStorage<Map<string, string>>();
+
+/** Run fn so every runWithKeyEntries call inside it reuses the same key per engine (falls over only on failure). */
+export function withStickyKey<T>(fn: () => Promise<T>): Promise<T> {
+  if (stickyScope.getStore()) return fn();
+  return stickyScope.run(new Map(), fn);
+}
+
 export function getKeyRuntime(engineId: string, key: string): KeyRuntimeState {
   const tag = keyTag(engineId, key);
   const st = keyRuntime.get(tag);
@@ -341,6 +352,12 @@ export async function runWithKeyEntries<T>(
   const cooled = mapped.filter((m) => m.until > now).sort((a, b) => a.until - b.until);
   const balanced = orderForBalance(engineId, active.map((m) => m.slot.tag));
   const ordered = balanced.map((i) => active[i].slot);
+  const sticky = stickyScope.getStore();
+  const pinned = sticky?.get(engineId);
+  if (pinned) {
+    const at = ordered.findIndex((sl) => sl.tag === pinned);
+    if (at > 0) ordered.unshift(...ordered.splice(at, 1));
+  }
 
   if (opts.allowKeylessFallback) {
     ordered.push({
@@ -403,6 +420,7 @@ export async function runWithKeyEntries<T>(
         });
       }
       if (slot.tag) releaseKey(slot.tag);
+      if (sticky && slot.tag) sticky.set(engineId, slot.tag);
       return res;
     } catch (err) {
       if (slot.tag) releaseKey(slot.tag);
@@ -476,6 +494,7 @@ export async function collectPaginatedSerp(
   fetchPage: (page: number) => Promise<{ organic: { position?: number; title: string; url: string; snippet?: string; displayedUrl?: string; date?: string }[]; totalResults?: number | null }>,
   opts: { perPage?: number; maxHardPages?: number } = {},
 ): Promise<{ organic: { position: number; title: string; url: string; snippet?: string; displayedUrl?: string; date?: string }[]; totalResults: number | null; pagesFetched: number }> {
+  if (!stickyScope.getStore()) return withStickyKey(() => collectPaginatedSerp(targetNum, startPage, fetchPage, opts));
   const wanted = Math.min(Math.max(Math.round(targetNum || 10), 1), 100);
   const perPage = opts.perPage ?? 10;
   const maxHardPages = opts.maxHardPages ?? 12;
