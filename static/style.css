@@ -270,3 +270,30 @@ details.advanced summary { cursor: pointer; font-size: 12.5px; color: var(--text
 /* search2api logo */
 .brand-icon.brand-logo { background: none; padding: 0; }
 .brand-icon.brand-logo svg { display: block; width: 34px; height: 34px; border-radius: 9px; }
+
+/* Monitor (simplified sub2api-style dashboard) */
+.mon-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.mon-tabs { display: flex; gap: 8px; flex-wrap: wrap; }
+.mon-good { color: var(--green); }
+.mon-warn { color: var(--amber); }
+.mon-bad { color: var(--red); }
+.mon-chart { position: relative; padding-left: 34px; }
+.mon-chart svg { display: block; border-bottom: 1px solid var(--border); }
+.mon-ymax { position: absolute; left: 0; top: 4px; font-size: 11px; color: var(--text-3); width: 30px; text-align: right; }
+.mon-ticks { display: flex; justify-content: space-between; font-size: 11px; color: var(--text-3); margin-top: 6px; }
+.mon-kind { background: var(--bg-card); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; }
+.mon-kind-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+.mon-kind-n { font-size: 22px; font-weight: 700; margin: 8px 0 2px; }
+.mon-kind-n small { font-size: 12px; font-weight: 500; color: var(--text-3); }
+.mon-rate { display: flex; align-items: center; gap: 8px; min-width: 120px; }
+.mon-rate-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
+.mon-rate-bar i { display: block; height: 100%; border-radius: 999px; }
+.mon-err { display: grid; grid-template-columns: auto auto minmax(0, 1fr); gap: 4px 10px; align-items: center; padding: 9px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+.mon-err:last-child { border-bottom: 0; }
+.mon-err-input { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mon-err-msg { grid-column: 1 / -1; color: var(--red); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.guide-token input { width: 100%; }
+.guide-lead { margin: 0 0 12px; color: var(--text-2); font-size: 13px; line-height: 1.6; }
+.guide-pane strong { display: block; margin-top: 12px; }
+@media (max-width: 960px) { .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } .two-col, .three-col { grid-template-columns: 1fr; } }
+.guide-pane .code-box pre { white-space: pre-wrap; word-break: break-all; padding-right: 64px; }

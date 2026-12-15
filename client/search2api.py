@@ -106,7 +106,7 @@ def main(argv):
         print(res["markdown"])
         return 0
     except Exception as e:
-        print(f"web-research {mode} failed: {e}", file=sys.stderr)
+        print(f"search2api {mode} failed: {e}", file=sys.stderr)
         return 1
 
 

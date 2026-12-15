@@ -41,8 +41,8 @@ search2api 在本地起一个网关，把多家服务商统一成三种能力，
 - **多 Key 池**：同一引擎可挂多把 Key，单 Key 独立启停、失败冷却、可配出口代理。
 - **额度与余额**：按月 / 按日限额，本地计数 + 支持的平台实时查询余额（如 Keenable、Tavily）。
 - **自动兜底可见**：每次返回都带 `attempts`，哪家失败、为什么失败一目了然。
-- **中文管理台**：概览、路由编排、密钥池、调试台、请求历史、选型调研、接入设置。
-- **多种接入方式**：REST API、MCP（Streamable HTTP / stdio）、零依赖 Python CLI。
+- **中文管理台**：概览、监控、路由编排、密钥池、调试台、请求历史、选型调研、接入设置。
+- **多种接入方式**：REST API、MCP（Streamable HTTP / stdio）、零依赖 Python CLI，以及给 Claude Code / Codex / OpenCode 用的 Skill（一句话安装）。
 - **安全默认**：只监听 `127.0.0.1`；绑定公网地址时强制要求 Bearer Token。
 
 ## 支持的引擎
@@ -117,19 +117,40 @@ curl -s http://127.0.0.1:6277/api/v1/serp -H "Content-Type: application/json" \
 - 返回统一包含 `ok`、`engine`、结构化结果、现成的 `markdown` 和 `attempts`。
 - 部署了 Token 时加上 `-H "Authorization: Bearer <TOKEN>"`。
 
+### Skill（Claude Code / Codex / OpenCode）
+
+不想占 MCP 工具上下文，可以装成 Skill：AI 在终端里调用零依赖的 `search2api.py`。一句话安装：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/sasharun/search2api/main/install.sh \
+  | bash -s -- --url https://你的网关域名 --token <TOKEN>
+```
+
+- 装到 `~/.agents/skills/search2api`（Codex、OpenCode 读取），并链接到 `~/.claude/skills/search2api`（Claude Code 读取）。
+- URL 和 Token 写进 `~/.config/search2api.env`（权限 600）。
+- 末尾加 `--mcp`：同时把 MCP 注册到本机已装的 claude / codex / opencode；`--mcp-only` 只注册 MCP。
+- 也可以用 `npx skills add sasharun/search2api -g`，再自己写 `~/.config/search2api.env`。
+
+Skill 源码在 [`skills/search2api`](skills/search2api)。管理台「接入与设置」页会按你的域名生成好所有命令，填入 Token 后一键复制。
+
 ### MCP
 
 服务启动后 MCP 地址是 `http://127.0.0.1:6277/mcp`（Streamable HTTP）。以 Claude Code / Codex 为例：
 
 ```sh
-claude mcp add --transport http search2api http://127.0.0.1:6277/mcp
+# Claude Code
+claude mcp add --transport http --scope user search2api http://127.0.0.1:6277/mcp \
+  --header "Authorization: Bearer <TOKEN>"
+
+# Codex
+export SEARCH2API_TOKEN=<TOKEN>
+codex mcp add search2api --url http://127.0.0.1:6277/mcp --bearer-token-env-var SEARCH2API_TOKEN
+
+# OpenCode
+opencode mcp add search2api --global --url http://127.0.0.1:6277/mcp --header "Authorization=Bearer <TOKEN>"
 ```
 
-```toml
-# ~/.codex/config.toml
-[mcp_servers.search2api]
-url = "http://127.0.0.1:6277/mcp"
-```
+本地免 Token 运行时可以去掉鉴权参数。
 
 也可以走 stdio：让客户端执行 `node /path/to/search2api/dist/index.js`（不带参数）。
 
@@ -148,6 +169,10 @@ python3 client/search2api.py serp   "SEO 关键词" --gl us --hl en --num 10
 从环境变量或 `~/.config/search2api.env` 读取 `SEARCH2API_URL`、`SEARCH2API_TOKEN`、`SEARCH2API_TIMEOUT`。
 
 ## 管理台
+
+**监控**：参考 sub2api 做的简化版，只看最关心的几件事：请求量、成功率、平均耗时（P50 / P95）、近 1 小时、请求趋势、Search / Fetch / SERP 分项、各引擎健康度和最近失败，24 小时 / 7 天 / 30 天切换，30 秒自动刷新。数据按小时聚合存在配置目录的 `metrics.json`，保留 31 天。
+
+![监控](docs/assets/dashboard-monitor.png)
 
 | 路由编排 | 接入与设置 |
 |---|---|
@@ -183,7 +208,8 @@ search2api 基于 Robin Bially 的 [search-rotation](https://github.com/robin-bi
 - Strict-priority failover or round-robin, per route.
 - Multiple keys per provider with per-key toggles, cooldowns and optional proxy; monthly/daily limits and live balance checks where supported.
 - Providers: Keenable, Exa, Tavily, Firecrawl, Parallel, Jina, Serper, SerpApi, Apify, Google PSE, You.com, DuckDuckGo.
-- Interfaces: REST (`/api/v1/search|fetch|serp`), MCP over Streamable HTTP (`/mcp`) or stdio, and a zero-dependency Python CLI.
+- Interfaces: REST (`/api/v1/search|fetch|serp`), MCP over Streamable HTTP (`/mcp`) or stdio, a zero-dependency Python CLI, and an agent **Skill** for Claude Code / Codex / OpenCode with a one-line installer (`install.sh`).
+- A simple **monitor** page: request volume, success rate, latency (P50/P95), per-route and per-engine health, recent failures.
 - Binds to `127.0.0.1` by default; any non-loopback bind requires a bearer token (`--token` / `SEARCH2API_TOKEN`).
 
 ```sh

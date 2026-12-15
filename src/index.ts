@@ -21,6 +21,7 @@ import {
 } from "./engines/index.js";
 import { UsageStore } from "./usage.js";
 import { HistoryStore } from "./history.js";
+import { MetricsStore, type MonitorRange } from "./metrics.js";
 import { SearchRouter, RouterError } from "./router.js";
 import { buildStatus, clearRemoteQuotaCache } from "./status.js";
 import { buildMcpServer } from "./mcp/server.js";
@@ -142,7 +143,9 @@ async function main(): Promise<void> {
   const getConfig = () => (cfg = store.load(defaults));
   const usage = new UsageStore(configDir());
   const history = new HistoryStore(path.join(configDir(), "history.json"));
-  const router = new SearchRouter({ getConfig, usage, adapters: ADAPTERS, history });
+  const metrics = new MetricsStore(path.join(configDir(), "metrics.json"), path.join(configDir(), "history.json"));
+  const recorder = { record: (e: Parameters<HistoryStore["record"]>[0]) => { history.record(e); metrics.record(e); } };
+  const router = new SearchRouter({ getConfig, usage, adapters: ADAPTERS, history: recorder });
 
   const month = () => usage.monthKey();
   const status = () => buildStatus(getConfig(), usage, ADAPTERS);
@@ -247,6 +250,7 @@ async function main(): Promise<void> {
       testEngine,
       historyList: (limit) => history.list(limit),
       historyClear: () => history.clear(),
+      monitor: (range, tz) => metrics.summary(range as MonitorRange, tz),
     }),
   );
   mountMcpHttp(app, mcpDeps, security);

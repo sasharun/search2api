@@ -32,17 +32,21 @@ const state = {
     loading: false,
     messages: [],
   },
+  monitor: { range: "24h", data: null, loading: false, error: "" },
+  guideTab: "skill",
+  guideToken: "",
   unauthorized: false,
 };
 
 const PAGE_META = {
   "/": { title: "概览", desc: "Search / Fetch / SERP 三链路状态、密钥余额与本月统计" },
+  "/monitor": { title: "监控", desc: "请求量、成功率、耗时与各引擎健康度，30 秒自动刷新" },
   "/routing": { title: "路由编排", desc: "Search、Fetch、SERP 三个独立面板分别管理优先级与启停" },
   "/keys": { title: "密钥池", desc: "查看各平台已挂载 Key、实时余额、冷却状态与独立出口代理" },
   "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP" },
   "/history": { title: "请求历史", desc: "查看最近 200 条调用记录、耗时与降级详情" },
   "/research": { title: "选型调研", desc: "2026-12-14 实测汇总与免费联网搜索 API 对比库" },
-  "/guide": { title: "接入与设置", desc: "REST (/search, /fetch, /serp) · 薄客户端 · MCP 接入指南" },
+  "/guide": { title: "接入与设置", desc: "Skill 一键安装 · MCP 接入（Claude Code / Codex / OpenCode）· REST API" },
 };
 
 /* ---------- 工具函数 ---------- */
@@ -174,6 +178,7 @@ async function refreshAll(silent = false) {
     $("#configpath").textContent = meta.configPath;
     $("#configpath").title = meta.configPath;
     render();
+    if (state.route === "/monitor") loadMonitor(true);
     if (!silent) toast("ok", "状态已刷新");
   } catch (err) {
     if (err.message !== "unauthorized") toast("error", "加载失败：" + err.message);
@@ -202,6 +207,11 @@ function render() {
   if (state.unauthorized || !state.config) return;
   const view = $("#view");
   if (state.route === "/") view.innerHTML = renderOverview();
+  else if (state.route === "/monitor") {
+    view.innerHTML = renderMonitor();
+    const m = state.monitor;
+    if (!m.data && !m.loading && !m.error) loadMonitor();
+  }
   else if (state.route === "/routing") view.innerHTML = renderRouting();
   else if (state.route === "/keys") view.innerHTML = renderKeys();
   else if (state.route === "/chat") {
@@ -1104,60 +1114,252 @@ function renderResearch() {
 
 /* ---------- 页面 7：接入与设置 ---------- */
 
+/* ---------- 监控（简化版：KPI + 趋势 + 引擎健康 + 最近错误） ---------- */
+
+const MON_RANGES = [["24h", "24 小时"], ["7d", "7 天"], ["30d", "30 天"]];
+const KIND_LABEL = { search: "Search 搜索", fetch: "Fetch 抓取", serp: "SERP 排名" };
+
+async function loadMonitor(silent = true) {
+  const m = state.monitor;
+  if (m.loading) return;
+  m.loading = true;
+  try {
+    m.data = await api(`/api/monitor?range=${m.range}&tz=${new Date().getTimezoneOffset()}`);
+    m.error = "";
+  } catch (err) {
+    if (err.message !== "unauthorized") m.error = err.message;
+  } finally {
+    m.loading = false;
+    if (state.route === "/monitor") render();
+    if (!silent && !m.error) toast("ok", "监控数据已刷新");
+  }
+}
+
+function monHealth(c) {
+  if (!c || !c.n) return { dot: "dot-off", label: "无流量", pill: "pill-muted" };
+  if (c.successRate >= 95) return { dot: "dot-ok", label: "正常", pill: "pill-ok" };
+  if (c.successRate >= 80) return { dot: "dot-warn", label: "波动", pill: "pill-warn" };
+  return { dot: "dot-err", label: "异常", pill: "pill-err" };
+}
+
+function monSlotLabel(iso, step) {
+  const d = new Date(iso);
+  const p = (n) => String(n).padStart(2, "0");
+  if (step >= 24) return `${d.getMonth() + 1}/${d.getDate()}`;
+  if (step > 1) return `${d.getMonth() + 1}/${d.getDate()} ${p(d.getHours())}:00`;
+  return `${p(d.getHours())}:00`;
+}
+
+function monChart(series, step) {
+  if (!series.length) return "";
+  const W = 720, H = 180, padT = 10, padB = 4;
+  const maxN = Math.max(1, ...series.map((s) => s.n));
+  const maxMs = Math.max(1, ...series.map((s) => s.avgMs));
+  const bw = W / series.length;
+  const gap = Math.min(4, bw * 0.25);
+  const y = (v) => H - padB - (v / maxN) * (H - padT - padB);
+  let bars = "";
+  const pts = [];
+  series.forEach((s, i) => {
+    const x = i * bw + gap / 2, w = Math.max(1, bw - gap);
+    const yOk = y(s.ok), yAll = y(s.n);
+    const tip = `${monSlotLabel(s.t, step)}  请求 ${s.n} · 成功 ${s.ok} · 失败 ${s.err} · 平均 ${fmtMs(s.avgMs)}`;
+    bars += `<g><title>${esc(tip)}</title>`;
+    bars += `<rect x="${x}" y="${padT}" width="${w}" height="${H - padT - padB}" fill="transparent"/>`;
+    if (s.ok) bars += `<rect x="${x}" y="${yOk}" width="${w}" height="${H - padB - yOk}" rx="2" fill="var(--green)" opacity=".85"/>`;
+    if (s.err) bars += `<rect x="${x}" y="${yAll}" width="${w}" height="${yOk - yAll}" rx="2" fill="var(--red)" opacity=".9"/>`;
+    bars += `</g>`;
+    if (s.n) pts.push(`${(x + w / 2).toFixed(1)},${(H - padB - (s.avgMs / maxMs) * (H - padT - padB) * 0.9).toFixed(1)}`);
+  });
+  const line = "";
+  const idx = [0, Math.floor((series.length - 1) / 2), series.length - 1];
+  const ticks = [...new Set(idx)].map((i) => `<span>${esc(monSlotLabel(series[i].t, step))}</span>`).join("");
+  return `
+    <div class="mon-chart">
+      <div class="mon-ymax">${maxN}</div>
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" width="100%" height="${H}">${bars}${line}</svg>
+      <div class="mon-ticks">${ticks}</div>
+    </div>`;
+}
+
+function renderMonitor() {
+  const m = state.monitor;
+  const tabs = MON_RANGES.map(([id, label]) =>
+    `<button class="tab-btn ${m.range === id ? "active" : ""}" data-act="mon-range" data-range="${id}">${label}</button>`).join("");
+  const head = `
+    <div class="mon-toolbar">
+      <div class="mon-tabs">${tabs}</div>
+      <div class="muted" style="font-size:12px">${m.data ? `每 30 秒自动刷新 · 更新于 ${fmtTime(m.data.generatedAt)}` : ""}</div>
+    </div>`;
+  if (!m.data) {
+    return head + `<div class="card"><p class="muted" style="text-align:center;padding:30px 0">${m.error ? "⚠️ 加载失败：" + esc(m.error) : "⏳ 正在加载监控数据..."}</p></div>`;
+  }
+  const d = m.data, s = d.summary;
+  const health = monHealth(s);
+  const kpi = (label, val, meta, cls = "") => `<div class="card"><div class="kpi-label">${label}</div><div class="kpi-val ${cls}">${val}</div><div class="kpi-meta">${meta}</div></div>`;
+  const rateCls = !s.n ? "" : s.successRate >= 95 ? "mon-good" : s.successRate >= 80 ? "mon-warn" : "mon-bad";
+
+  const kinds = ["search", "fetch", "serp"].map((k) => {
+    const c = d.kinds[k] || { n: 0, ok: 0, err: 0, avgMs: 0, successRate: 0 };
+    const h = monHealth(c);
+    return `<div class="mon-kind"><div class="mon-kind-top"><span class="pill pill-${k}">${KIND_LABEL[k]}</span><span class="pill ${h.pill}">${h.label}</span></div>
+      <div class="mon-kind-n">${c.n}<small> 次</small></div>
+      <div class="muted" style="font-size:12px">成功率 ${c.n ? c.successRate + "%" : "—"} · 平均 ${c.n ? fmtMs(c.avgMs) : "—"}</div></div>`;
+  }).join("");
+
+  const engineRows = d.engines.length ? d.engines.map((e) => {
+    const h = monHealth(e);
+    const meta = engineById(e.id);
+    return `<tr>
+      <td><div style="display:flex;align-items:center;gap:8px">${meta ? logoHtml(meta) : ""}<strong>${esc(meta?.name || e.id)}</strong></div></td>
+      <td class="mono">${e.n}</td>
+      <td><div class="mon-rate"><div class="mon-rate-bar"><i style="width:${e.successRate}%;background:${e.successRate >= 95 ? "var(--green)" : e.successRate >= 80 ? "var(--amber)" : "var(--red)"}"></i></div><span class="mono">${e.successRate}%</span></div></td>
+      <td class="mono">${fmtMs(e.avgMs)}</td>
+      <td><span class="status-dot ${h.dot}"></span>${h.label}${e.err ? ` <span class="muted">· 失败 ${e.err}</span>` : ""}</td>
+    </tr>`;
+  }).join("") : `<tr><td colspan="5" class="muted" style="text-align:center;padding:22px">这段时间还没有请求</td></tr>`;
+
+  const errors = (state.history || []).filter((h) => !h.ok).slice(0, 8);
+  const errRows = errors.length ? errors.map((h) => `
+    <div class="mon-err">
+      <span class="pill pill-${esc(h.kind)}">${esc(h.kind)}</span>
+      <span class="mono muted">${fmtTime(h.ts)}</span>
+      <span class="mon-err-input" title="${esc(h.input)}">${esc(h.input)}</span>
+      <span class="mon-err-msg" title="${esc(h.error || "")}">${esc(h.error || "失败")}</span>
+    </div>`).join("") : `<p class="muted" style="text-align:center;padding:16px 0">🎉 最近没有失败请求</p>`;
+
+  return `
+    ${head}
+    <div class="kpi-grid">
+      ${kpi("请求总数", s.n.toLocaleString(), `成功 ${s.ok} · 失败 ${s.err}`)}
+      ${kpi("成功率", s.n ? s.successRate + "%" : "—", `<span class="status-dot ${health.dot}"></span>${health.label} · 自动降级 ${s.failover} 次`, rateCls)}
+      ${kpi("平均耗时", s.n ? fmtMs(s.avgMs) : "—", `P50 ≈ ${s.n ? fmtMs(s.p50) : "—"} · P95 ≈ ${s.n ? fmtMs(s.p95) : "—"}`)}
+      ${kpi("近 1 小时", s.lastHour, s.lastHourErr ? `<span style="color:var(--red)">失败 ${s.lastHourErr}</span>` : "没有失败")}
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head"><div><h2 class="card-title">请求趋势</h2><div class="card-sub">柱子：<b style="color:var(--green)">成功</b> / <b style="color:var(--red)">失败</b>，鼠标悬停看每段的请求数和平均耗时</div></div></div>
+      ${monChart(d.series, d.stepHours)}
+    </div>
+    <div class="three-col" style="margin-bottom:16px">${kinds}</div>
+    <div class="two-col">
+      <div class="card">
+        <div class="card-head"><div><h2 class="card-title">引擎健康</h2><div class="card-sub">含自动降级时的每次尝试；≥95% 正常，≥80% 波动，其余异常</div></div></div>
+        <div class="table-wrap"><table><thead><tr><th>引擎</th><th>调用</th><th>成功率</th><th>平均耗时</th><th>状态</th></tr></thead><tbody>${engineRows}</tbody></table></div>
+      </div>
+      <div class="card">
+        <div class="card-head"><div><h2 class="card-title">最近失败</h2><div class="card-sub">所有引擎都失败才算一次失败请求</div></div><a class="btn btn-sm btn-ghost" href="#/history">全部历史 →</a></div>
+        ${errRows}
+      </div>
+    </div>`;
+}
+
+/* ---------- 接入与设置：MCP / Skill 两种接入 + REST ---------- */
+
+const GH_REPO = "sasharun/search2api";
+
+function guideCommands(token) {
+  const origin = location.origin;
+  const T = token || "<你的TOKEN>";
+  const raw = `https://raw.githubusercontent.com/${GH_REPO}/main/install.sh`;
+  return {
+    skillOne: `curl -fsSL ${raw} | bash -s -- --url ${origin} --token ${T}`,
+    allOne: `curl -fsSL ${raw} | bash -s -- --url ${origin} --token ${T} --mcp`,
+    npxSkill: `npx skills add ${GH_REPO} -g
+mkdir -p ~/.config && printf 'SEARCH2API_URL=${origin}\\nSEARCH2API_TOKEN=${T}\\n' > ~/.config/search2api.env && chmod 600 ~/.config/search2api.env`,
+    claudeMcp: `claude mcp add --transport http --scope user search2api ${origin}/mcp --header "Authorization: Bearer ${T}"`,
+    codexMcp: `export SEARCH2API_TOKEN=${T}   # 建议写进 ~/.bashrc / ~/.zshrc
+codex mcp add search2api --url ${origin}/mcp --bearer-token-env-var SEARCH2API_TOKEN`,
+    opencodeMcp: `opencode mcp add search2api --global --url ${origin}/mcp --header "Authorization=Bearer ${T}"`,
+    jsonMcp: JSON.stringify({ mcpServers: { search2api: { type: "http", url: `${origin}/mcp`, headers: { Authorization: `Bearer ${T}` } } } }, null, 2),
+    curlSearch: `curl -s ${origin}/api/v1/search \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"query":"Python 3.13 release notes"}'`,
+    curlFetch: `curl -s ${origin}/api/v1/fetch \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"url":"https://example.com"}'`,
+    curlSerp: `curl -s ${origin}/api/v1/serp \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"query":"cloudflare workers pricing","gl":"us","hl":"en","num":10}'`,
+  };
+}
+
+function codeBox(id, text) {
+  return `<div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-cmd" data-cmd="${id}">复制</button><pre data-cmd-out="${id}">${esc(text)}</pre></div>`;
+}
+
+function refreshGuideCommands() {
+  const cmds = guideCommands(state.guideToken);
+  document.querySelectorAll("[data-cmd-out]").forEach((el) => { el.textContent = cmds[el.dataset.cmdOut] || ""; });
+}
+
 function renderGuide() {
   const origin = location.origin;
   const s = state.config.settings;
-  const curlSearch = `curl -s ${origin}/api/v1/search \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <你的TOKEN>" \\
-  -d '{"query":"Python 3.13 release notes","provider":"auto"}'`;
-  const curlFetch = `curl -s ${origin}/api/v1/fetch \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <你的TOKEN>" \\
-  -d '{"url":"https://example.com","provider":"auto"}'`;
-  const curlSerp = `curl -s ${origin}/api/v1/serp \\
-  -H "Content-Type: application/json" \\
-  -H "Authorization: Bearer <你的TOKEN>" \\
-  -d '{"query":"cloudflare workers pricing","gl":"us","hl":"en","num":10,"provider":"auto"}'`;
-  const thinCli = `# 客户端只需配置这两行（~/.config/search2api.env）
-SEARCH2API_URL=${origin}
-SEARCH2API_TOKEN=<公网部署后填写>
+  const c = guideCommands(state.guideToken);
+  const tab = state.guideTab || "skill";
+  const tabBtn = (id, label) => `<button class="tab-btn ${tab === id ? "active" : ""}" data-act="guide-tab" data-tab="${id}">${label}</button>`;
 
-# 三种能力统一调用
-python3 client/search2api.py search "你的问题"
-python3 client/search2api.py fetch "https://example.com"
-python3 client/search2api.py serp "SEO关键词" --gl us --hl en --num 10`;
+  const skillPane = `
+    <p class="guide-lead">Skill 方式：AI 在终端里跑一个零依赖的 Python 小脚本，按需调用，<b>不占 MCP 工具上下文</b>。Claude Code、Codex、OpenCode 都能用。</p>
+    <strong>① 一句话安装（推荐）</strong>
+    <div class="card-sub" style="margin:4px 0 6px">装到 <span class="mono">~/.agents/skills/search2api</span>（Codex / OpenCode 读取），并链接到 <span class="mono">~/.claude/skills/</span>（Claude Code 读取）；URL 和 Token 写进 <span class="mono">~/.config/search2api.env</span>（权限 600）。</div>
+    ${codeBox("skillOne", c.skillOne)}
+    <strong>② 或用 npx skills 安装</strong>
+    ${codeBox("npxSkill", c.npxSkill)}
+    <div class="card-sub">装好后重开会话，直接说“帮我搜一下……”“读一下这个网页……”，AI 会自己调用 search2api skill。</div>`;
+
+  const mcpPane = `
+    <p class="guide-lead">MCP 方式：注册远程 MCP 端点 <span class="mono">${esc(origin)}/mcp</span>（Streamable HTTP + Bearer Token），AI 直接拿到 search / fetch 等工具。</p>
+    <strong>Claude Code</strong>
+    ${codeBox("claudeMcp", c.claudeMcp)}
+    <strong>Codex CLI</strong>
+    ${codeBox("codexMcp", c.codexMcp)}
+    <strong>OpenCode</strong>
+    ${codeBox("opencodeMcp", c.opencodeMcp)}
+    <strong>Cursor / 其他支持 mcpServers JSON 的客户端</strong>
+    ${codeBox("jsonMcp", c.jsonMcp)}
+    <strong>懒人：Skill + 三家 MCP 一起装</strong>
+    <div class="card-sub" style="margin:4px 0 6px">脚本会检测本机已装的 claude / codex / opencode，分别注册 MCP，同时装好 Skill。</div>
+    ${codeBox("allOne", c.allOne)}`;
+
+  const restPane = `
+    <p class="guide-lead">任何语言、脚本、业务项目都可以直接打 REST 接口，provider 不填即自动链路。</p>
+    <strong>搜索 POST /api/v1/search</strong>${codeBox("curlSearch", c.curlSearch)}
+    <strong>抓取原文 POST /api/v1/fetch</strong>${codeBox("curlFetch", c.curlFetch)}
+    <strong>Google SERP POST /api/v1/serp</strong>${codeBox("curlSerp", c.curlSerp)}`;
 
   return `
     <div class="stack">
       <div class="card">
         <div class="card-head">
           <div>
-            <h2 class="card-title">统一 REST API 接入</h2>
-            <div class="card-sub">支持任意客户端、脚本、Hermes 或其他业务项目直接调用（本地免 Token 时可省略 Authorization 头）</div>
+            <h2 class="card-title">把 search2api 接进你的 AI 工具</h2>
+            <div class="card-sub">两种方式任选：Skill（轻量、省上下文）或 MCP（原生工具）。复制命令前可以先填 Token。</div>
           </div>
         </div>
-        <strong>1. 搜索接口（POST /api/v1/search）</strong>
-        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlSearch)}">复制</button><pre>${esc(curlSearch)}</pre></div>
-        <strong>2. 抓取原文接口（POST /api/v1/fetch）</strong>
-        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlFetch)}">复制</button><pre>${esc(curlFetch)}</pre></div>
-        <strong>3. Google SERP 排名接口（POST /api/v1/serp）</strong>
-        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(curlSerp)}">复制</button><pre>${esc(curlSerp)}</pre></div>
-        <strong>4. 本地极简薄客户端（client/web.py）</strong>
-        <div class="code-box"><button class="btn btn-sm code-copy" data-act="copy-text" data-text="${esc(thinCli)}">复制</button><pre>${esc(thinCli)}</pre></div>
+        <div class="guide-token">
+          <input type="password" id="guide-token" data-act="guide-token" placeholder="粘贴访问 Token，自动填进下面的命令（只在本页使用，不保存、不上传）" value="${esc(state.guideToken || "")}" autocomplete="off">
+        </div>
+        <div class="mon-tabs" style="margin:12px 0 14px">${tabBtn("skill", "Skill 一键安装")}${tabBtn("mcp", "MCP 接入")}${tabBtn("rest", "REST API")}</div>
+        <div class="guide-pane">${tab === "skill" ? skillPane : tab === "mcp" ? mcpPane : restPane}</div>
+        <div class="card-sub" style="margin-top:10px">⚠️ 命令里带 Token，别贴到公开的地方；不小心泄露就去服务器的环境文件里换一个新 Token。</div>
       </div>
 
       <div class="card">
         <div class="card-head">
           <div>
             <h2 class="card-title">服务运行信息</h2>
-            <div class="card-sub">配置文件保存在本机，权限 0600，绝不向前端返回明文 Key</div>
+            <div class="card-sub">配置文件保存在服务器本机，权限 0600，绝不向前端返回明文 Key</div>
           </div>
         </div>
         <div class="route-list">
           <div class="route-row"><strong>监听端口</strong><span class="mono" style="margin-left:auto">${s.port}</span></div>
           <div class="route-row"><strong>Token 鉴权</strong><span class="pill ${s.tokenSet ? "pill-ok" : "pill-warn"}" style="margin-left:auto">${s.tokenSet ? "已开启" : "本地预览模式（免登录）"}</span></div>
           <div class="route-row"><strong>MCP 端点</strong><span class="mono" style="margin-left:auto">${esc(origin)}/mcp</span></div>
+          <div class="route-row"><strong>Skill 源码</strong><a class="mono" style="margin-left:auto" href="https://github.com/${GH_REPO}/tree/main/skills/search2api" target="_blank" rel="noopener">github.com/${GH_REPO}/skills/search2api</a></div>
           <div class="route-row"><strong>配置文件路径</strong><span class="mono" style="margin-left:auto">${esc(state.meta?.configPath || "")}</span></div>
         </div>
       </div>
@@ -1565,6 +1767,18 @@ document.addEventListener("click", async (ev) => {
     return;
   }
 
+  if (act === "mon-range") {
+    state.monitor.range = actEl.dataset.range;
+    state.monitor.data = null; state.monitor.error = "";
+    render();
+    return;
+  }
+  if (act === "guide-tab") { state.guideTab = actEl.dataset.tab; render(); return; }
+  if (act === "copy-cmd") {
+    await navigator.clipboard.writeText(guideCommands(state.guideToken)[actEl.dataset.cmd] || "");
+    toast("ok", state.guideToken ? "已复制（含 Token）" : "已复制，记得把 <你的TOKEN> 换成真实 Token");
+    return;
+  }
   if (act === "copy-text") {
     await navigator.clipboard.writeText(actEl.dataset.text || "");
     toast("ok", "已复制到剪贴板");
@@ -1744,6 +1958,19 @@ $("#btn-refresh-balance").addEventListener("click", async () => {
 });
 
 window.addEventListener("hashchange", () => setRoute(parseHash()));
+
+document.addEventListener("input", (ev) => {
+  if (ev.target && ev.target.id === "guide-token") {
+    state.guideToken = ev.target.value.trim();
+    refreshGuideCommands();
+  }
+});
+
+setInterval(async () => {
+  if (state.route !== "/monitor" || document.hidden || state.unauthorized) return;
+  try { state.history = (await api("/api/history?limit=200")).entries || []; } catch { /* ignore */ }
+  loadMonitor(true);
+}, 30000);
 
 initTheme();
 state.route = parseHash();

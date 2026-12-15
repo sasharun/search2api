@@ -31,6 +31,7 @@ export interface WebDeps {
   testEngine(id: string, kind: Capability, arg: string, signal?: AbortSignal, keyId?: string): Promise<TestResult>;
   historyList(limit: number): HistoryEntry[];
   historyClear(): void;
+  monitor?(range: string, tzOffsetMin: number): unknown;
 }
 
 function routerStatus(code: RouterErrorCode): 400 | 502 | 503 | 504 {
@@ -702,6 +703,13 @@ export function buildWebApp(deps: WebDeps) {
     const n = Number(c.req.query("limit") ?? 50);
     const limit = Number.isFinite(n) && n > 0 ? n : 50;
     return c.json({ entries: deps.historyList(limit) });
+  });
+
+  app.get("/api/monitor", (c) => {
+    if (!deps.monitor) return c.json({ error: "monitor unavailable" }, 404);
+    const range = ["24h", "7d", "30d"].includes(c.req.query("range") ?? "") ? c.req.query("range")! : "24h";
+    const tz = Number(c.req.query("tz") ?? 0);
+    return c.json(deps.monitor(range, Number.isFinite(tz) && Math.abs(tz) <= 840 ? tz : 0) as object);
   });
 
   app.delete("/api/history", (c) => {
