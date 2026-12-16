@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { parseOfficialRows, parseScraperlinkRows } from '../src/engines/apify.js';
+import { parseOfficialRows, parseScraperlinkRows, withRunSlot } from '../src/engines/apify.js';
 
 test('apify scraperlink parser: orders pages, skips merged row, dedupes tracking variants, caps num', () => {
   const rows = [
@@ -19,4 +19,12 @@ test('apify scraperlink parser: orders pages, skips merged row, dedupes tracking
 test('apify official parser: reads organicResults across pages with dedupe', () => {
   const rows = [{ organicResults: [{ url: 'https://a.com', title: 'A' }] }, { organicResults: [{ url: 'http://www.a.com/', title: 'dup' }, { url: 'https://b.com', title: 'B' }] }];
   assert.deepEqual(parseOfficialRows(rows, 10).map((o) => o.url), ['https://a.com', 'https://b.com']);
+});
+
+test('apify withRunSlot caps concurrent runs per key', async () => {
+  let active = 0, peak = 0;
+  const job = () => withRunSlot('k', 2, async () => { active++; peak = Math.max(peak, active); await new Promise((r) => setTimeout(r, 20)); active--; return 1; });
+  const out = await Promise.all([job(), job(), job(), job(), job()]);
+  assert.equal(out.length, 5);
+  assert.equal(peak, 2);
 });

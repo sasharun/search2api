@@ -30,6 +30,24 @@ async function callStandbyRag(
 
 const SL_LIMITS = [10, 20, 30, 40, 50, 100];
 
+// Apify Free plan allows 5 concurrent Actor runs per account (users/me/limits:
+// maxConcurrentActorJobs); a 6th run-sync call fails with HTTP 402, which would put the key
+// in cooldown. Queue SERP runs per key instead (extra.maxConcurrentRuns, default 5).
+const runGates = new Map<string, { active: number; queue: (() => void)[] }>();
+export async function withRunSlot<T>(key: string, limit: number, fn: () => Promise<T>): Promise<T> {
+  let g = runGates.get(key);
+  if (!g) runGates.set(key, (g = { active: 0, queue: [] }));
+  const gate = g;
+  if (gate.active >= limit) await new Promise<void>((resolve) => gate.queue.push(resolve));
+  gate.active += 1;
+  try {
+    return await fn();
+  } finally {
+    gate.active -= 1;
+    gate.queue.shift()?.();
+  }
+}
+
 /** Parse scraperlink/google-search-results-serp-scraper dataset rows into ranked organic items. */
 export function parseScraperlinkRows(rows: any[], num: number): SerpOrganicItem[] {
   const pages = (Array.isArray(rows) ? rows : [])
@@ -111,12 +129,14 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
           hl,
           include_merged: false,
         };
-        if (page > 1) body.start = (page - 1) * num;
-        const items = await httpJson<any[]>(
+        // Verified 2026-12-15: `page` selects the SERP page (`start` is ignored).
+        if (page > 1) body.page = (page - 1) * Math.ceil(limit / 10) + 1;
+        const maxRuns = Math.max(1, Number(ctx.extra?.maxConcurrentRuns) || 5);
+        const items = await withRunSlot(slot.key || "", maxRuns, () => httpJson<any[]>(
           `${baseUrl(slot.baseUrl)}/acts/scraperlink~google-search-results-serp-scraper/run-sync-get-dataset-items?timeout=60`,
           { method: "POST", headers: { "content-type": "application/json", ...bearer(slot.key) }, body: JSON.stringify(body) },
           { signal: ctx.signal, timeoutMs: 70_000, proxyUrl: slot.proxyUrl },
-        );
+        ));
         const organic = parseScraperlinkRows(items, num);
         if (!organic.length) throw new Error("apify: scraperlink SERP 未返回排名结果");
         const pagesFetched = (Array.isArray(items) ? items : []).filter((p) => p?.page_number !== "all").length;
@@ -125,7 +145,8 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
 
       const maxPagesPerQuery = Math.min(10, Math.max(1, Math.ceil(num / 10)));
       const actorTimeout = Math.min(180, 75 + maxPagesPerQuery * 10);
-      const items = await httpJson<any[]>(
+      const maxRunsOfficial = Math.max(1, Number(ctx.extra?.maxConcurrentRuns) || 5);
+      const items = await withRunSlot(slot.key || "", maxRunsOfficial, () => httpJson<any[]>(
         `${baseUrl(slot.baseUrl)}/acts/apify~google-search-scraper/run-sync-get-dataset-items?timeout=${actorTimeout}`,
         {
           method: "POST",
@@ -141,7 +162,7 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
           }),
         },
         { signal: ctx.signal, timeoutMs: (actorTimeout + 10) * 1000, proxyUrl: slot.proxyUrl },
-      );
+      ));
       const organic = parseOfficialRows(items, num);
       if (!organic.length) throw new Error("apify: Google Search Scraper 未返回排名结果");
       return { organic, totalResults: null, pagesFetched: (Array.isArray(items) && items.length) || maxPagesPerQuery };
