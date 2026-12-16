@@ -1,5 +1,5 @@
 import type { EngineAdapter, EngineContext, FetchInput, KeyBalance, KeyEntry, SearchInput, SearchOutcome, SerpInput, SerpOrganicItem, SerpOutcome } from "../types.js";
-import { bearer, cap, HttpError, httpJson, NeedsKeyError, resolveActiveEntries, runWithKeyEntries, TargetFetchError } from "./base.js";
+import { bearer, cap, HttpError, httpJson, NeedsKeyError, normalizeUrlKey, resolveActiveEntries, runWithKeyEntries, TargetFetchError } from "./base.js";
 
 const SIGNUP = "https://console.apify.com/settings/integrations";
 const DEFAULT_BASE = "https://api.apify.com/v2";
@@ -28,21 +28,101 @@ async function callStandbyRag(
   return Array.isArray(rows) ? rows : [];
 }
 
+const SL_LIMITS = [10, 20, 30, 40, 50, 100];
+
+/** Parse scraperlink/google-search-results-serp-scraper dataset rows into ranked organic items. */
+export function parseScraperlinkRows(rows: any[], num: number): SerpOrganicItem[] {
+  const pages = (Array.isArray(rows) ? rows : [])
+    .filter((p) => p && Array.isArray(p.results) && p.page_number !== "all")
+    .sort((a, b) => Number(a.page_number) - Number(b.page_number));
+  const seen = new Set<string>();
+  const organic: SerpOrganicItem[] = [];
+  for (const pageObj of pages) {
+    for (const r of pageObj.results) {
+      if (!r || typeof r.url !== "string" || !r.url.trim()) continue;
+      const url = r.url.trim();
+      const key = normalizeUrlKey(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      organic.push({
+        position: organic.length + 1,
+        title: String(r.title || url),
+        url,
+        snippet: typeof r.description === "string" ? r.description.trim() : undefined,
+        date: typeof r.date === "string" ? r.date : undefined,
+      });
+      if (organic.length >= num) return organic;
+    }
+  }
+  return organic;
+}
+
+/** Parse apify/google-search-scraper dataset rows (one row per SERP page). */
+export function parseOfficialRows(rows: any[], num: number): SerpOrganicItem[] {
+  const seen = new Set<string>();
+  const organic: SerpOrganicItem[] = [];
+  for (const pageObj of Array.isArray(rows) ? rows : []) {
+    const rawOrganic = Array.isArray(pageObj?.organicResults) ? pageObj.organicResults : [];
+    for (const r of rawOrganic) {
+      if (!r || typeof r.url !== "string" || !r.url.trim()) continue;
+      const url = r.url.trim();
+      const key = normalizeUrlKey(url);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      organic.push({
+        position: organic.length + 1,
+        title: String(r.title || url),
+        url,
+        snippet: typeof r.description === "string" ? r.description.trim() : undefined,
+        displayedUrl: typeof r.displayedUrl === "string" ? r.displayedUrl : undefined,
+        date: typeof r.date === "string" ? r.date : undefined,
+      });
+      if (organic.length >= num) return organic;
+    }
+  }
+  return organic;
+}
+
 async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> {
   if (!resolveActiveEntries("apify", ctx).length) throw new NeedsKeyError("apify", SIGNUP);
   const num = cap(input.num, 10, 100);
   const gl = (input.gl || "us").toLowerCase();
   const hl = (input.hl || "en").toLowerCase();
+  const page = Math.max(1, Math.round(Number(input.page) || 1));
+  // extra.serpActor: "scraperlink" (default) | "official".
+  // Measured 2026-12-15 on a Free-plan account: apify/google-search-scraper spends 47-72 s
+  // waiting on a single Google page (CPU ~3%, independent of input; 4/5 runs timed out at 5
+  // concurrent), $0.0045/page, 8-9 organic per page. scraperlink/google-search-results-serp-scraper
+  // returned 2 pages in 8-11 s, 5/5 ok at 5 concurrent, 10 per page, $0.0005/page.
+  const actor = String(ctx.extra?.serpActor || "scraperlink").toLowerCase() === "official" ? "official" : "scraperlink";
 
   return runWithKeyEntries(
     "apify",
     ctx,
     { retryStatuses: [401, 402, 403, 429] },
     async (slot) => {
-      // SERP always uses Google Search Scraper (pay-per-event, ~$0.0045/page on Free plan).
-      // The Standby RAG Web Browser crawls every result page, costs far more per call,
-      // and does not return true Google positions, so it is no longer used for SERP.
-      // Full Google Search Scraper actor: natively paginates up to 10 pages (~100 results) in one run.
+      if (actor === "scraperlink") {
+        const limit = SL_LIMITS.find((n) => n >= num) ?? 100;
+        const body: Record<string, unknown> = {
+          keyword: input.query,
+          limit: String(limit),
+          gl: gl.toUpperCase(),
+          country: gl.toUpperCase(),
+          hl,
+          include_merged: false,
+        };
+        if (page > 1) body.start = (page - 1) * num;
+        const items = await httpJson<any[]>(
+          `${baseUrl(slot.baseUrl)}/acts/scraperlink~google-search-results-serp-scraper/run-sync-get-dataset-items?timeout=60`,
+          { method: "POST", headers: { "content-type": "application/json", ...bearer(slot.key) }, body: JSON.stringify(body) },
+          { signal: ctx.signal, timeoutMs: 70_000, proxyUrl: slot.proxyUrl },
+        );
+        const organic = parseScraperlinkRows(items, num);
+        if (!organic.length) throw new Error("apify: scraperlink SERP 未返回排名结果");
+        const pagesFetched = (Array.isArray(items) ? items : []).filter((p) => p?.page_number !== "all").length;
+        return { organic, totalResults: null, pagesFetched: pagesFetched || Math.ceil(limit / 10) };
+      }
+
       const maxPagesPerQuery = Math.min(10, Math.max(1, Math.ceil(num / 10)));
       const actorTimeout = Math.min(180, 75 + maxPagesPerQuery * 10);
       const items = await httpJson<any[]>(
@@ -53,7 +133,6 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
           body: JSON.stringify({
             queries: input.query,
             maxPagesPerQuery,
-            resultsPerPage: 10,
             countryCode: gl,
             languageCode: hl,
             mobileResults: false,
@@ -63,40 +142,9 @@ async function serp(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome> 
         },
         { signal: ctx.signal, timeoutMs: (actorTimeout + 10) * 1000, proxyUrl: slot.proxyUrl },
       );
-
-      const seen = new Set<string>();
-      const organic: SerpOrganicItem[] = [];
-      let totalResults: number | null = null;
-      const pages = Array.isArray(items) ? items : [];
-      for (const pageObj of pages) {
-        if (totalResults === null && typeof pageObj?.searchQuery?.resultsTotal === "number") {
-          totalResults = pageObj.searchQuery.resultsTotal;
-        }
-        const rawOrganic = Array.isArray(pageObj?.organicResults) ? pageObj.organicResults : [];
-        for (const r of rawOrganic) {
-          if (!r || typeof r.url !== "string" || !r.url.trim()) continue;
-          const url = r.url.trim();
-          if (seen.has(url)) continue;
-          seen.add(url);
-          organic.push({
-            position: organic.length + 1,
-            title: String(r.title || url),
-            url,
-            snippet: typeof r.description === "string" ? r.description.trim() : undefined,
-            displayedUrl: typeof r.displayedUrl === "string" ? r.displayedUrl : undefined,
-            date: typeof r.date === "string" ? r.date : undefined,
-          });
-          if (organic.length >= num) break;
-        }
-        if (organic.length >= num) break;
-      }
-
+      const organic = parseOfficialRows(items, num);
       if (!organic.length) throw new Error("apify: Google Search Scraper 未返回排名结果");
-      return {
-        organic,
-        totalResults,
-        pagesFetched: pages.length || maxPagesPerQuery,
-      };
+      return { organic, totalResults: null, pagesFetched: (Array.isArray(items) && items.length) || maxPagesPerQuery };
     },
   );
 }
@@ -187,8 +235,8 @@ export const APIFY: EngineAdapter = {
     monthlyFree: 0,
     quota: { period: "month", unit: "credits", estimated: true, costs: { serp: 1, search: 1, fetch: 1 } },
     quotaEndpoint: false,
-    extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选)" }],
-    notes: "SERP 走 Google Search Scraper Actor（按页计费，每 10 条约 $0.0045，真实 Google 排名）；search/fetch 走 RAG Web Browser（会抓整页，较贵）。支持实时查美元余额。",
+    extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选)" }, { key: "serpActor", label: "SERP Actor: scraperlink(默认) / official" }],
+    notes: "SERP 默认走 scraperlink Google SERP Actor（每页 10 条约 $0.0005，实测 8–11 秒）；extra.serpActor=official 可切回官方 Google Search Scraper（约 $0.0045/页，免费账户实测单页 47–72 秒）；search/fetch 走 RAG Web Browser（会抓整页，较贵）。支持实时查美元余额。",
     defaultEnabled: false,
   },
   serp,

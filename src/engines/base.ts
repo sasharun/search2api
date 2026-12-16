@@ -496,7 +496,7 @@ export function normalizeUrlKey(raw: string): string {
   if (u.protocol !== "http:" && u.protocol !== "https:") return raw;
   const host = u.hostname.toLowerCase().replace(/^www\./, "");
   const port = u.port && u.port !== "80" && u.port !== "443" ? ":" + u.port : "";
-  const tracking = /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|ref_src|_hsenc|_hsmi|yclid)$/i;
+  const tracking = /^(utm_.*|fbclid|gclid|dclid|msclkid|mc_cid|mc_eid|igshid|ref_src|_hsenc|_hsmi|yclid|srsltid)$/i;
   const params = [...u.searchParams.entries()].filter(([k]) => !tracking.test(k));
   params.sort(([a, av], [b, bv]) => (a === b ? (av < bv ? -1 : av > bv ? 1 : 0) : a < b ? -1 : 1));
   const q = params.length ? "?" + params.map(([k, v]) => encodeURIComponent(k) + "=" + encodeURIComponent(v)).join("&") : "";
