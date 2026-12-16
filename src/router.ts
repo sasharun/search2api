@@ -268,6 +268,7 @@ export class SearchRouter {
         const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
         throw new RouterError(`当前没有可用的 ${label} 引擎${retryHint}，请检查链路开关或 Key 配置。`, attempts, 'NO_AVAILABLE_ENGINE');
       }
+      let emptyFallback: { value: SearchOutcome; engine: string; ms: number } | undefined;
       for (const c of candidates) {
         signal.throwIfAborted();
         let reservation: Health | undefined;
@@ -309,6 +310,13 @@ export class SearchRouter {
         const health = this.state(c); health.failures = 0; health.until = 0;
         this.recordUsage(c, kind, input);
         recordRemoteConsumption(c.adapter, c.ctx, requestCost(c.adapter, kind, input));
+        // Opt-in (S2A_EMPTY_FAILOVER=1): a search that returns zero items falls through to the next engine
+        // (inspired by sparelay empty-result failover). Not a failure: no cooldown. Costs extra quota, so default off.
+        if (kind === 'search' && process.env.S2A_EMPTY_FAILOVER === '1' && typeof value !== 'string' && 'items' in value && value.items.length === 0 && c !== candidates[candidates.length - 1]) {
+          attempts.push({ engine: c.adapter.meta.id, ok: false, ms: Date.now() - at, error: '空结果，转下一引擎' });
+          emptyFallback ??= { value, engine: c.adapter.meta.id, ms: Date.now() - at };
+          continue;
+        }
         attempts.push({ engine: c.adapter.meta.id, ok: true, ms: Date.now() - at });
         const resultSummary =
           typeof value === 'string'
@@ -318,6 +326,11 @@ export class SearchRouter {
               : { count: value.items.length, items: value.items };
         this.opts.history?.record({ kind, input: rawInput, engine: c.adapter.meta.id, ok: true, ms: Date.now() - start, attempts, result: resultSummary });
         return { value, engine: c.adapter.meta.id, attempts };
+      }
+      if (emptyFallback) {
+        attempts.push({ engine: emptyFallback.engine, ok: true, ms: emptyFallback.ms });
+        this.opts.history?.record({ kind, input: rawInput, engine: emptyFallback.engine, ok: true, ms: Date.now() - start, attempts, result: { count: 0, items: [] } });
+        return { value: emptyFallback.value, engine: emptyFallback.engine, attempts };
       }
       const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
       const message = attempts.length === candidates.length
