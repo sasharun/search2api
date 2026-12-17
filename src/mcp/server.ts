@@ -135,6 +135,107 @@ export function buildMcpServer(deps: McpDeps): McpServer {
     },
   );
 
+  const signalOf = (extra: { signal: AbortSignal }) => (deps.requestSignal ? AbortSignal.any([extra.signal, deps.requestSignal]) : extra.signal);
+  const failoverLine = (attempts: { engine: string; ok: boolean; error?: string }[]) => {
+    const failed = attempts.filter((a) => !a.ok).map((a) => `${a.engine}: ${a.error}`);
+    return failed.length ? `Failover after: ${failed.join("; ")}` : "";
+  };
+
+  server.registerTool(
+    "search_maps",
+    {
+      title: "Google Maps / Local Search",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description:
+        "Find local businesses and places on Google Maps (name, address, coordinates, rating, review count, category, phone, website, Google place id, opening state) through the maps provider rotation (Searlo, Serper) with failover. Use it for 'coffee shops near X', lead lists or checking a business listing; use search_web for general web pages. Pin the area with ll (\"@lat,lng,zoomz\") or give a free-text location, which is appended to the query (\"dentist in Austin, TX\"); without either the search covers the gl country (US-wide by default). Each call costs provider credits (Searlo 1, Serper 3). The result names the provider and every failed attempt.",
+      inputSchema: {
+        query: z.string().min(1).describe("What to look for, e.g. 'coffee shops' or 'Blue Bottle Coffee'"),
+        ll: z.string().optional().describe("Map viewport as '@lat,lng,zoomz', e.g. '@37.3382,-121.8863,13z'. Takes precedence over location."),
+        location: z.string().optional().describe("Free-text area such as 'San Jose, CA'; appended to the query when ll is not given."),
+        gl: z.string().min(2).max(5).optional().describe("Country code, default us"),
+        hl: z.string().min(2).max(8).optional().describe("Language code, default en"),
+        num: z.number().int().min(1).max(20).optional().describe("Max places to return (1-20, default provider page size 20)"),
+        page: z.number().int().min(1).max(100).optional().describe("Result page, starting at 1"),
+        engine: z.string().optional().describe("Preferred maps engine id; failover stays active."),
+      },
+    },
+    async ({ query, ll, location, gl, hl, num, page, engine }, extra) => {
+      const r = await withRouterDiagnostics(deps.router.maps({ query, ll, location, gl, hl, num, page }, { preferEngine: engine, signal: signalOf(extra) }));
+      const lines = r.places.map((p) => {
+        const bits = [`${p.position}. ${p.title}${p.category ? ` (${p.category})` : ""}`];
+        if (p.address) bits.push(`   ${p.address}`);
+        const meta = [p.rating !== undefined ? `★${p.rating}${p.reviews !== undefined ? ` (${p.reviews})` : ""}` : "", p.phone ?? "", p.website ?? "", p.openState ?? ""].filter(Boolean);
+        if (meta.length) bits.push(`   ${meta.join(" · ")}`);
+        if (p.lat !== undefined && p.lng !== undefined) bits.push(`   ${p.lat},${p.lng}${p.placeId ? ` · placeId ${p.placeId}` : ""}`);
+        return bits.join("\n");
+      });
+      const head = [`Maps "${query}"${ll ? ` ${ll}` : location ? ` in ${location}` : ""} via ${r.engine} (${r.places.length} places)`];
+      const fo = failoverLine(r.attempts);
+      if (fo) head.push(fo);
+      return {
+        structuredContent: { engine: r.engine, query, places: r.places },
+        content: [{ type: "text", text: [...head, lines.join("\n") || "No places found."].join("\n\n") }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "ai_answer",
+    {
+      title: "AI Assistant Answer",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+      description:
+        "Ask a public AI assistant (ChatGPT, Microsoft Copilot or Google Gemini) a prompt and get the answer it shows its own users, with the sources it cited. Use it for AI-visibility / brand-mention tracking or to compare what each assistant says; it is not a general LLM call. Answers are generated live, take 15-60 seconds, vary between runs and cost provider credits (Searlo: Gemini 4, ChatGPT/Copilot 8). Platforms can be switched off in the dashboard; a disabled or unknown platform returns an error listing the valid ones.",
+      inputSchema: {
+        query: z.string().min(1).max(500).describe("The prompt, as a user would type it"),
+        platform: z.string().optional().describe("chatgpt (default), copilot or gemini"),
+        gl: z.string().min(2).max(5).optional().describe("Country code (best effort)"),
+        hl: z.string().min(2).max(8).optional().describe("Language to ask in"),
+        engine: z.string().optional().describe("Preferred provider id; failover stays active."),
+      },
+    },
+    async ({ query, platform, gl, hl, engine }, extra) => {
+      const r = await withRouterDiagnostics(deps.router.aiAnswer({ query, platform: platform ?? "chatgpt", gl, hl }, { preferEngine: engine, signal: signalOf(extra) }));
+      const head = [`${r.platform} answer via ${r.engine}${r.model ? ` (model ${r.model})` : ""}${r.complete === false ? " [may be cut short]" : ""}`];
+      const fo = failoverLine(r.attempts);
+      if (fo) head.push(fo);
+      const cites = r.citations.map((c, i) => `[${i + 1}] ${c.title ? `${c.title} — ` : ""}${c.url}`).join("\n");
+      return {
+        structuredContent: { engine: r.engine, platform: r.platform, model: r.model ?? "", answer: r.answer, answerMarkdown: r.answerMarkdown, citations: r.citations },
+        content: [{ type: "text", text: [...head, r.answerMarkdown, cites ? `Sources:\n${cites}` : "No sources cited."].join("\n\n") }],
+      };
+    },
+  );
+
+  server.registerTool(
+    "verify_email",
+    {
+      title: "Verify Email",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description:
+        "Check whether an email address can receive mail: status valid / invalid / catch_all / unknown / error plus score, reason, disposable, role account, catch-all, MX found and mail provider. Use it before outreach or to clean a list; pass emails for a batch (max 25). Each definite verdict costs provider credits (Searlo 5; unknown is free). It never sends an email.",
+      inputSchema: {
+        email: z.string().optional().describe("One address to verify"),
+        emails: z.array(z.string()).max(25).optional().describe("Up to 25 addresses (use instead of email)"),
+        engine: z.string().optional().describe("Preferred provider id; failover stays active."),
+      },
+    },
+    async ({ email, emails, engine }, extra) => {
+      const list = emails?.length ? emails : email ? [email] : [];
+      if (!list.length) return { isError: true, content: [{ type: "text", text: "Provide email or emails." }] };
+      const results = await withRouterDiagnostics(deps.router.verifyEmails(list, { preferEngine: engine, signal: signalOf(extra) }));
+      const lines = results.map((r) =>
+        r.ok
+          ? `${r.email}: ${r.status}${r.score != null ? ` (score ${r.score})` : ""}${r.reason ? ` — ${r.reason}` : ""}${r.disposable ? " [disposable]" : ""}${r.roleAccount ? " [role]" : ""}${r.provider ? ` · ${r.provider}` : ""} via ${r.engine}`
+          : `${r.email}: error — ${r.error}`,
+      );
+      return {
+        structuredContent: { results },
+        content: [{ type: "text", text: lines.join("\n") }],
+      };
+    },
+  );
+
   server.registerTool(
     "get_engine_status",
     {

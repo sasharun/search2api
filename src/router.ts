@@ -1,4 +1,4 @@
-import type { Attempt, Capability, EngineAdapter, EngineContext, FetchInput, FetchResponse, HistoryRecord, SearchInput, SearchOutcome, SearchResponse, SerpInput, SerpOutcome, SerpResponse } from './types.js';
+import type { AiInput, AiOutcome, AiResponse, AnyInput, Attempt, Capability, EmailInput, EmailOutcome, EmailResponse, EngineAdapter, EngineContext, FetchInput, FetchResponse, HistoryRecord, MapsInput, MapsOutcome, MapsResponse, SearchInput, SearchOutcome, SearchResponse, SerpInput, SerpOutcome, SerpResponse } from './types.js';
 import type { EngineConfig, PolyConfig } from './config.js';
 import type { UsageStore } from './usage.js';
 import { quotaStatus, remainingPct, requestCost } from './quota.js';
@@ -20,7 +20,7 @@ export class RouterError extends Error {
   }
 }
 
-interface Candidate { adapter: EngineAdapter; ctx: EngineContext; }
+interface Candidate { adapter: EngineAdapter; ctx: EngineContext; healthKey: string; }
 interface Health { identity: string; failures: number; until: number; reserved: number; }
 export interface RouterOptions {
   preferEngine?: string;
@@ -35,8 +35,57 @@ export function isCapabilityEnabled(e: EngineConfig, kind: Capability): boolean 
   if (!e.enabled) return false;
   if (kind === 'search') return e.searchEnabled !== false;
   if (kind === 'fetch') return e.fetchEnabled !== false;
+  // New route types are opt-in per engine (missing = off), unlike the legacy three.
+  if (kind === 'maps') return e.mapsEnabled === true;
+  if (kind === 'ai') return e.aiEnabled === true;
+  if (kind === 'email') return e.emailEnabled === true;
   return e.serpEnabled !== false;
 }
+
+export const KIND_LABEL: Record<Capability, string> = { search: 'Search', fetch: 'Fetch', serp: 'SERP', maps: 'Maps', ai: 'AI', email: 'Email' };
+
+export function handlerFor(adapter: EngineAdapter | undefined, kind: Capability): unknown {
+  if (!adapter) return undefined;
+  switch (kind) {
+    case 'search': return adapter.search;
+    case 'fetch': return adapter.fetchUrl;
+    case 'serp': return adapter.serp;
+    case 'maps': return adapter.maps;
+    case 'ai': return adapter.aiAnswer;
+    case 'email': return adapter.verifyEmail;
+  }
+}
+
+/** Engine order for a route (search uses the engines array order). */
+export function routeOrder(cfg: PolyConfig, kind: Capability, platform?: string): string[] {
+  switch (kind) {
+    case 'search': return cfg.engines.map(e => e.id);
+    case 'fetch': return cfg.fetchOrder;
+    case 'serp': return cfg.serpOrder ?? [];
+    case 'maps': return cfg.mapsOrder ?? [];
+    case 'email': return cfg.emailOrder ?? [];
+    case 'ai': {
+      const own = platform ? cfg.aiPlatformOrder?.[platform] : undefined;
+      if (own?.length) return [...own, ...(cfg.aiOrder ?? []).filter(id => !own.includes(id))];
+      return cfg.aiOrder ?? [];
+    }
+  }
+}
+
+export function timeoutSecFor(cfg: PolyConfig, kind: Capability): number {
+  const s = cfg.settings;
+  switch (kind) {
+    case 'search': return s.searchTimeoutSec ?? 20;
+    case 'fetch': return s.fetchTimeoutSec ?? 45;
+    case 'serp': return s.serpTimeoutSec ?? 90;
+    case 'maps': return s.mapsTimeoutSec ?? 30;
+    case 'ai': return s.aiTimeoutSec ?? 120;
+    case 'email': return s.emailTimeoutSec ?? 60;
+  }
+}
+
+const EMAIL_RE = /^[^\s@<>()[\],;:"]+@[^\s@<>()[\],;:"]+\.[^\s@<>()[\],;:"]{2,}$/;
+export const MAX_EMAIL_BATCH = 25;
 
 export function hasAvailableCredentials(adapter: EngineAdapter, e: EngineConfig, kind: Capability): boolean {
   const hasEnabledKey = (e.keys ?? []).some((k) => k.enabled && k.key.trim());
@@ -49,7 +98,8 @@ export function hasAvailableCredentials(adapter: EngineAdapter, e: EngineConfig,
 
 /** Identical concurrent requests share one upstream call (env S2A_COALESCE=0 turns it off). */
 interface Inflight { promise: Promise<ExecResult>; waiters: number; controller: AbortController; }
-type ExecResult = { value: SearchOutcome | SerpOutcome | string; engine: string; attempts: Attempt[] };
+type ExecValue = SearchOutcome | SerpOutcome | string | MapsOutcome | AiOutcome | EmailOutcome;
+type ExecResult = { value: ExecValue; engine: string; attempts: Attempt[] };
 
 export class SearchRouter {
   private rr = new Map<string, number>();
@@ -63,7 +113,9 @@ export class SearchRouter {
 
   private now(): number { return this.opts.now?.() ?? Date.now(); }
   private state(c: Candidate): Health {
-    const id = c.adapter.meta.id;
+    // Legacy routes share one health record per engine; maps/ai/email get their own
+    // (AI per platform), so a slow ChatGPT answer never cools the engine's maps route.
+    const id = c.healthKey;
     const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl]), c.ctx.extra]);
     let state = this.health.get(id);
     if (!state || state.identity !== identity) { state = { identity, failures: 0, until: 0, reserved: 0 }; this.health.set(id, state); }
@@ -99,7 +151,7 @@ export class SearchRouter {
     state.until = this.now() + delay;
   }
 
-  private async chain(kind: Capability, signal: AbortSignal, opts: RouterOptions, searchInput?: SearchInput): Promise<{ candidates: Candidate[]; earliestRetryAt?: number }> {
+  private async chain(kind: Capability, signal: AbortSignal, opts: RouterOptions, searchInput?: SearchInput, aiPlatform?: string): Promise<{ candidates: Candidate[]; earliestRetryAt?: number }> {
     signal.throwIfAborted();
     const cfg = this.opts.getConfig();
     const byId = new Map(this.opts.adapters.map(a => [a.meta.id, a]));
@@ -108,20 +160,15 @@ export class SearchRouter {
     if (onlyEngine && !byId.has(onlyEngine)) {
       throw new RouterError(`未知的引擎 ID: ${onlyEngine}`, [], 'UNKNOWN_PROVIDER');
     }
-    const order = onlyEngine
-      ? [onlyEngine]
-      : kind === 'fetch'
-        ? cfg.fetchOrder
-        : kind === 'serp'
-          ? (cfg.serpOrder ?? [])
-          : cfg.engines.map(e => e.id);
+    const order = onlyEngine ? [onlyEngine] : routeOrder(cfg, kind, aiPlatform);
     const entries: Candidate[] = [];
     let earliestRetryAt: number | undefined;
 
     for (const id of new Set(order)) {
       const adapter = byId.get(id); const e = cfg.engines.find(e => e.id === id);
-      const hasHandler = kind === 'search' ? adapter?.search : kind === 'fetch' ? adapter?.fetchUrl : adapter?.serp;
+      const hasHandler = handlerFor(adapter, kind);
       if (!adapter || !e || (!onlyEngine && !isCapabilityEnabled(e, kind)) || !hasHandler) continue;
+      if (kind === 'ai' && aiPlatform && !(adapter.meta.aiPlatforms ?? []).includes(aiPlatform)) continue;
       if (!onlyEngine && !hasAvailableCredentials(adapter, e, kind)) continue;
       let keys = e.keys;
       if (opts.onlyKeyId && keys) {
@@ -129,7 +176,8 @@ export class SearchRouter {
         if (!picked) throw new RouterError(`找不到指定的 Key (${opts.onlyKeyId})`, [], 'INVALID_INPUT');
         keys = [{ ...picked, enabled: true }];
       }
-      const c: Candidate = { adapter, ctx: { apiKey: e.apiKey, keys, extra: e.extra, signal } };
+      const healthKey = kind === 'search' || kind === 'fetch' || kind === 'serp' ? id : kind === 'ai' ? `${id}:ai:${aiPlatform ?? ''}` : `${id}:${kind}`;
+      const c: Candidate = { adapter, ctx: { apiKey: e.apiKey, keys, extra: e.extra, signal }, healthKey };
       if (searchInput && hasTimeFilter(searchInput) && !adapter.supportsSearchTime?.(searchInput, c.ctx)) continue;
       const until = this.state(c).until;
       if (!onlyEngine && until > this.now()) {
@@ -161,7 +209,7 @@ export class SearchRouter {
       rated.filter(r => r.pct !== null && r.pct > 0 && r.pct <= 0.1),
       cfg.settings.strictFreeMode ? [] : rated.filter(r => r.pct !== null && r.pct <= 0),
     ];
-    const pool = JSON.stringify([kind, Boolean(searchInput && hasTimeFilter(searchInput)), rated.map(r => r.c.adapter.meta.id).sort()]);
+    const pool = JSON.stringify([kind, aiPlatform ?? null, Boolean(searchInput && hasTimeFilter(searchInput)), rated.map(r => r.c.adapter.meta.id).sort()]);
     const turn = prefer ? 0 : (this.rr.get(pool) ?? 0);
     if (!prefer) this.rr.set(pool, turn + 1);
     let ordered = groups.flatMap(group => {
@@ -172,7 +220,7 @@ export class SearchRouter {
     return { candidates: ordered, earliestRetryAt };
   }
 
-  private recordUsage(c: Candidate, kind: Capability, input: SearchInput | FetchInput | SerpInput, error?: string): void {
+  private recordUsage(c: Candidate, kind: Capability, input: AnyInput, error?: string): void {
     try { this.opts.usage.record(c.adapter.meta.id, kind, error, requestCost(c.adapter, kind, input), c.adapter.meta.quota?.timeZone); }
     catch { console.error('[search2api] Failed to save usage.'); }
   }
@@ -184,7 +232,7 @@ export class SearchRouter {
    * shared call is only aborted once every waiter has gone. Diagnostics (onlyEngine /
    * onlyKeyId) are never shared.
    */
-  private async executeShared(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult & { coalesced?: boolean; cached?: boolean }> {
+  private async executeShared(kind: Capability, input: AnyInput, opts: RouterOptions): Promise<ExecResult & { coalesced?: boolean; cached?: boolean }> {
     if (opts.onlyEngine || opts.onlyKeyId || process.env.S2A_COALESCE === '0') return this.execute(kind, input, opts);
     opts.signal?.throwIfAborted();
     const key = JSON.stringify([kind, input, opts.preferEngine ?? null]);
@@ -237,15 +285,10 @@ export class SearchRouter {
     } finally { leave(); }
   }
 
-  private async execute(kind: Capability, input: SearchInput | FetchInput | SerpInput, opts: RouterOptions): Promise<ExecResult> {
+  private async execute(kind: Capability, input: AnyInput, opts: RouterOptions): Promise<ExecResult> {
     const start = Date.now();
     const cfg = this.opts.getConfig();
-    const timeoutSec =
-      kind === 'search'
-        ? (cfg.settings.searchTimeoutSec ?? 20)
-        : kind === 'fetch'
-          ? (cfg.settings.fetchTimeoutSec ?? 45)
-          : (cfg.settings.serpTimeoutSec ?? 90);
+    const timeoutSec = timeoutSecFor(cfg, kind);
     const timeoutMs = timeoutSec * 1000;
     const controller = new AbortController();
     let timedOut = false;
@@ -260,12 +303,19 @@ export class SearchRouter {
         ? [(input as SearchInput).query, hasTimeFilter(input as SearchInput) ? `[${describeSearchTime(input as SearchInput)}]` : ''].filter(Boolean).join(' ')
         : kind === 'serp'
           ? `${(input as SerpInput).query} [${(input as SerpInput).gl || 'us'}/${(input as SerpInput).hl || 'en'}]`
-          : (input as FetchInput).url;
+          : kind === 'maps'
+            ? [(input as MapsInput).query, (input as MapsInput).location ? `@ ${(input as MapsInput).location}` : '', (input as MapsInput).ll ?? ''].filter(Boolean).join(' ')
+            : kind === 'ai'
+              ? `${(input as AiInput).query} [${(input as AiInput).platform}]`
+              : kind === 'email'
+                ? (input as EmailInput).email
+                : (input as FetchInput).url;
+    const aiPlatform = kind === 'ai' ? (input as AiInput).platform : undefined;
     try {
-      const { candidates, earliestRetryAt } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined);
+      const { candidates, earliestRetryAt } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined, aiPlatform);
       if (!candidates.length) {
         const retryHint = earliestRetryAt ? `（所有候选引擎冷却中，最早 ${Math.max(1, Math.ceil((earliestRetryAt - this.now()) / 1000))}s 后恢复）` : '';
-        const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
+        const label = KIND_LABEL[kind] + (aiPlatform ? ` (${aiPlatform})` : '');
         throw new RouterError(`当前没有可用的 ${label} 引擎${retryHint}，请检查链路开关或 Key 配置。`, attempts, 'NO_AVAILABLE_ENGINE');
       }
       let emptyFallback: { value: SearchOutcome; engine: string; ms: number } | undefined;
@@ -282,16 +332,9 @@ export class SearchRouter {
           reservation = health;
         }
         const at = Date.now();
-        let value: SearchOutcome | SerpOutcome | string;
+        let value: ExecValue;
         try {
-          value = await abortable<SearchOutcome | SerpOutcome | string>(
-            kind === 'search'
-              ? c.adapter.search!(input as SearchInput, c.ctx)
-              : kind === 'fetch'
-                ? c.adapter.fetchUrl!(input as FetchInput, c.ctx)
-                : c.adapter.serp!(input as SerpInput, c.ctx),
-            signal,
-          );
+          value = await abortable<ExecValue>(this.invoke(c, kind, input), signal);
           signal.throwIfAborted();
         } catch (err) {
           const elapsed = Date.now() - at;
@@ -318,12 +361,7 @@ export class SearchRouter {
           continue;
         }
         attempts.push({ engine: c.adapter.meta.id, ok: true, ms: Date.now() - at });
-        const resultSummary =
-          typeof value === 'string'
-            ? { chars: value.length, markdown: value }
-            : 'organic' in value
-              ? { count: value.organic.length, organic: value.organic }
-              : { count: value.items.length, items: value.items };
+        const resultSummary = summarize(kind, value);
         this.opts.history?.record({ kind, input: rawInput, engine: c.adapter.meta.id, ok: true, ms: Date.now() - start, attempts, result: resultSummary });
         return { value, engine: c.adapter.meta.id, attempts };
       }
@@ -332,7 +370,7 @@ export class SearchRouter {
         this.opts.history?.record({ kind, input: rawInput, engine: emptyFallback.engine, ok: true, ms: Date.now() - start, attempts, result: { count: 0, items: [] } });
         return { value: emptyFallback.value, engine: emptyFallback.engine, attempts };
       }
-      const label = kind === 'search' ? 'Search' : kind === 'fetch' ? 'Fetch' : 'SERP';
+      const label = KIND_LABEL[kind];
       const message = attempts.length === candidates.length
         ? `全部 ${attempts.length} 个 ${label} 引擎均失败。`
         : '可用免费额度已耗尽。';
@@ -343,6 +381,90 @@ export class SearchRouter {
       if (err instanceof RouterError) throw err;
       throw new RouterError(message, attempts, timedOut ? 'TIMEOUT' : 'UPSTREAM_FAILURE');
     } finally { clearTimeout(timer); }
+  }
+
+  private invoke(c: Candidate, kind: Capability, input: AnyInput): Promise<ExecValue> {
+    switch (kind) {
+      case 'search': return c.adapter.search!(input as SearchInput, c.ctx);
+      case 'fetch': return c.adapter.fetchUrl!(input as FetchInput, c.ctx);
+      case 'serp': return c.adapter.serp!(input as SerpInput, c.ctx);
+      case 'maps': return c.adapter.maps!(input as MapsInput, c.ctx);
+      case 'ai': return c.adapter.aiAnswer!(input as AiInput, c.ctx);
+      case 'email': return c.adapter.verifyEmail!(input as EmailInput, c.ctx);
+    }
+  }
+
+  async maps(input: MapsInput, opts: RouterOptions = {}): Promise<MapsResponse> {
+    const query = (input.query || '').trim();
+    if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
+    const ll = input.ll?.trim();
+    if (ll && !/^@-?\d{1,3}(\.\d+)?,-?\d{1,3}(\.\d+)?(,\d{1,2}(\.\d+)?z)?$/.test(ll)) {
+      throw new RouterError(`ll 格式应为 "@纬度,经度,缩放z"，例如 @37.3382,-121.8863,13z，收到: ${ll}`, [], 'INVALID_INPUT');
+    }
+    const clean: MapsInput = {
+      query,
+      ...(ll ? { ll } : {}),
+      ...(input.location?.trim() ? { location: input.location.trim() } : {}),
+      gl: (input.gl || 'us').toLowerCase(),
+      hl: (input.hl || 'en').toLowerCase(),
+      ...(input.num !== undefined ? { num: Math.max(1, Math.min(20, Math.round(input.num))) } : {}),
+      ...(input.page !== undefined && input.page > 1 ? { page: Math.min(100, Math.round(input.page)) } : {}),
+    };
+    const { value, engine, attempts, coalesced } = await this.executeShared('maps', clean, opts);
+    return { ...(value as MapsOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+  }
+
+  /** AI platforms some adapter serves, with their global enable switch. */
+  aiPlatforms(): { id: string; enabled: boolean; engines: string[] }[] {
+    const cfg = this.opts.getConfig();
+    const ids = new Set<string>();
+    for (const a of this.opts.adapters) for (const p of a.meta.aiPlatforms ?? []) ids.add(p);
+    return [...ids].map(id => ({
+      id,
+      enabled: cfg.settings.aiPlatforms?.[id] !== false,
+      engines: routeOrder(cfg, 'ai', id).filter(eid => this.opts.adapters.find(a => a.meta.id === eid)?.meta.aiPlatforms?.includes(id)),
+    }));
+  }
+
+  async aiAnswer(input: AiInput, opts: RouterOptions = {}): Promise<AiResponse> {
+    const query = (input.query || '').trim();
+    if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
+    const platform = (input.platform || 'chatgpt').trim().toLowerCase();
+    const known = this.aiPlatforms();
+    const p = known.find(k => k.id === platform);
+    if (!p) throw new RouterError(`不支持的 AI 平台: ${platform}（可选: ${known.map(k => k.id).join(', ')}）`, [], 'INVALID_INPUT');
+    if (!p.enabled) throw new RouterError(`AI 平台 ${platform} 已在配置中关闭`, [], 'NO_AVAILABLE_ENGINE');
+    const clean: AiInput = { query, platform, ...(input.gl ? { gl: input.gl.toLowerCase() } : {}), ...(input.hl ? { hl: input.hl.toLowerCase() } : {}) };
+    const { value, engine, attempts, coalesced } = await this.executeShared('ai', clean, opts);
+    return { ...(value as AiOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+  }
+
+  async verifyEmail(input: EmailInput, opts: RouterOptions = {}): Promise<EmailResponse> {
+    const email = (input.email || '').trim();
+    if (!email) throw new RouterError('email 不能为空', [], 'INVALID_INPUT');
+    if (email.length > 254 || !EMAIL_RE.test(email)) throw new RouterError(`邮箱格式无效: ${email}`, [], 'INVALID_INPUT');
+    const { value, engine, attempts, coalesced } = await this.executeShared('email', { email }, opts);
+    return { ...(value as EmailOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+  }
+
+  /** Batch verification (max MAX_EMAIL_BATCH, 2 at a time: verifiers pace and answer 429 when busy). */
+  async verifyEmails(emails: string[], opts: RouterOptions = {}): Promise<({ ok: true } & EmailResponse | { ok: false; email: string; code: RouterErrorCode; error: string; attempts: Attempt[] })[]> {
+    const list = [...new Set(emails.map(e => String(e ?? '').trim()).filter(Boolean))];
+    if (!list.length) throw new RouterError('emails 不能为空', [], 'INVALID_INPUT');
+    if (list.length > MAX_EMAIL_BATCH) throw new RouterError(`一次最多验证 ${MAX_EMAIL_BATCH} 个邮箱`, [], 'INVALID_INPUT');
+    const out: Awaited<ReturnType<SearchRouter['verifyEmails']>> = new Array(list.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < list.length) {
+        const i = next++;
+        try { out[i] = { ok: true, ...(await this.verifyEmail({ email: list[i] }, opts)) }; }
+        catch (err) {
+          out[i] = { ok: false, email: list[i], code: err instanceof RouterError ? err.code : 'UPSTREAM_FAILURE', error: err instanceof Error ? err.message : String(err), attempts: err instanceof RouterError ? err.attempts : [] };
+        }
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    return out;
   }
 
   async search(input: SearchInput, opts: RouterOptions = {}): Promise<SearchResponse> {
@@ -376,5 +498,19 @@ export class SearchRouter {
     if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
     const { value, engine, attempts, coalesced } = await this.executeShared('serp', { ...input, query }, opts);
     return { ...(value as SerpOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+  }
+}
+
+function summarize(kind: Capability, value: ExecValue): NonNullable<HistoryRecord['result']> {
+  if (typeof value === 'string') return { chars: value.length, markdown: value };
+  switch (kind) {
+    case 'serp': return { count: (value as SerpOutcome).organic.length, organic: (value as SerpOutcome).organic };
+    case 'maps': return { count: (value as MapsOutcome).places.length, places: (value as MapsOutcome).places.slice(0, 20) };
+    case 'ai': {
+      const v = value as AiOutcome;
+      return { chars: v.answerMarkdown.length, count: v.citations.length, answer: v.answerMarkdown.slice(0, 3000), citations: v.citations.slice(0, 20) };
+    }
+    case 'email': return { count: 1, email: value as EmailOutcome };
+    default: return { count: (value as SearchOutcome).items.length, items: (value as SearchOutcome).items };
   }
 }

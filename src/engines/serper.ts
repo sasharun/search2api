@@ -1,4 +1,5 @@
-import type { EngineAdapter, EngineContext, KeyBalance, KeyEntry, SearchInput, SearchOutcome, SerpInput, SerpOrganicItem, SerpOutcome } from "../types.js";
+import type { EngineAdapter, EngineContext, KeyBalance, KeyEntry, MapsInput, MapsOutcome, MapsPlace, SearchInput, SearchOutcome, SerpInput, SerpOrganicItem, SerpOutcome } from "../types.js";
+import { mapsQuery, normalizeSearloPlace } from "./searlo.js";
 import { cap, collectPaginatedSerp, HttpError, httpJson, NeedsKeyError, resolveActiveEntries, runWithKeyEntries } from "./base.js";
 
 const SIGNUP = "https://serper.dev/api-key";
@@ -70,6 +71,37 @@ async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOut
   };
 }
 
+/** Google Maps via POST /maps (3 credits per call, ~20 places per page). */
+async function maps(input: MapsInput, ctx: EngineContext): Promise<MapsOutcome> {
+  if (!resolveActiveEntries("serper", ctx).length) throw new NeedsKeyError("serper", SIGNUP);
+  const data = await runWithKeyEntries(
+    "serper",
+    ctx,
+    { retryStatuses: [400, 401, 402, 403, 429] },
+    (slot) =>
+      httpJson<any>(
+        `${baseUrl(slot.baseUrl)}/maps`,
+        {
+          method: "POST",
+          headers: { "content-type": "application/json", "X-API-KEY": slot.key! },
+          body: JSON.stringify({
+            q: mapsQuery(input),
+            ...(input.ll ? { ll: input.ll } : {}),
+            gl: input.gl || "us",
+            hl: input.hl || "en",
+            ...(input.page && input.page > 1 ? { page: Math.round(input.page) } : {}),
+          }),
+        },
+        { signal: ctx.signal, timeoutMs: 25_000, proxyUrl: slot.proxyUrl },
+      ),
+  );
+  const raw = Array.isArray(data?.places) ? data.places : [];
+  let places = raw.map(normalizeSearloPlace).filter((p: MapsPlace | null): p is MapsPlace => p !== null);
+  if (input.num !== undefined) places = places.slice(0, cap(input.num, 20, 20));
+  const ll = typeof data?.ll === "string" ? data.ll : undefined;
+  return { places, ...(ll ? { ll } : {}) };
+}
+
 async function checkKeyBalance(entry: KeyEntry, ctx: EngineContext): Promise<KeyBalance> {
   const checkedAt = new Date().toISOString();
   try {
@@ -104,15 +136,16 @@ export const SERPER: EngineAdapter = {
     homepage: "https://serper.dev",
     signupUrl: SIGNUP,
     keyless: "no",
-    capabilities: ["serp", "search"],
+    capabilities: ["serp", "search", "maps"],
     monthlyFree: 2500,
-    quota: { period: "month", unit: "credits", limit: 2500, estimated: true, costs: { serp: 1, search: 1 } },
+    quota: { period: "month", unit: "credits", limit: 2500, estimated: true, costs: { serp: 1, search: 1, maps: 3 } },
     quotaEndpoint: false,
     extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选)" }],
-    notes: "Google SERP 主力（单页 10 条 / 1 credit，指定 num>10 自动翻页拼接至最多 100 条），支持免费查实时余额。",
+    notes: "Google SERP 主力（单页 10 条 / 1 credit，指定 num>10 自动翻页拼接至最多 100 条），Maps 本地商家（/maps，3 credits），支持免费查实时余额。",
     defaultEnabled: true,
   },
   serp: querySerper,
   search,
+  maps,
   checkKeyBalance,
 };

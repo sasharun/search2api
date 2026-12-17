@@ -1,4 +1,12 @@
-export type Capability = "search" | "fetch" | "serp";
+export type Capability = "search" | "fetch" | "serp" | "maps" | "ai" | "email";
+
+/** Route types added after search/fetch/serp; each has its own order, toggle and timeout. */
+export const EXTRA_CAPABILITIES = ["maps", "ai", "email"] as const;
+export type ExtraCapability = (typeof EXTRA_CAPABILITIES)[number];
+
+/** AI answer platforms known to search2api; an engine lists the ones it serves in meta.aiPlatforms. */
+export const AI_PLATFORMS = ["chatgpt", "copilot", "gemini", "perplexity", "google_ai_mode"] as const;
+export type AiPlatform = (typeof AI_PLATFORMS)[number];
 
 export interface KeyBalance {
   remaining?: number;
@@ -68,6 +76,94 @@ export interface SerpOutcome {
   pagesFetched?: number;
 }
 
+export interface MapsInput {
+  query: string;
+  /** Google viewport token "@lat,lng,zoomz", e.g. "@37.3382,-121.8863,13z". */
+  ll?: string;
+  /** Free-text area ("San Jose, CA"); providers without a location field get it appended to the query. */
+  location?: string;
+  gl?: string;
+  hl?: string;
+  num?: number;
+  page?: number;
+}
+
+export interface MapsPlace {
+  position: number;
+  title: string;
+  address?: string;
+  lat?: number;
+  lng?: number;
+  rating?: number;
+  reviews?: number;
+  category?: string;
+  phone?: string;
+  website?: string;
+  placeId?: string;
+  cid?: string;
+  price?: string;
+  hours?: unknown;
+  openNow?: boolean | null;
+  openState?: string;
+  businessStatus?: string;
+  thumbnailUrl?: string;
+}
+
+export interface MapsOutcome {
+  places: MapsPlace[];
+  /** Viewport the provider actually searched, when it reports one. */
+  ll?: string;
+}
+
+export interface AiInput {
+  query: string;
+  platform: string;
+  gl?: string;
+  hl?: string;
+}
+
+export interface AiCitation {
+  url: string;
+  title?: string;
+  domain?: string;
+}
+
+export interface AiOutcome {
+  answer: string;
+  answerMarkdown: string;
+  citations: AiCitation[];
+  platform: string;
+  model?: string;
+  complete?: boolean;
+  related?: string[];
+}
+
+export interface EmailInput {
+  email: string;
+}
+
+export type EmailStatus = "valid" | "invalid" | "catch_all" | "unknown" | "error";
+
+export interface EmailOutcome {
+  email: string;
+  status: EmailStatus;
+  /** Status word exactly as the provider sent it. */
+  rawStatus?: string;
+  score?: number | null;
+  reason?: string;
+  disposable?: boolean | null;
+  roleAccount?: boolean | null;
+  catchAll?: boolean | null;
+  freeProvider?: boolean | null;
+  mxFound?: boolean | null;
+  smtpCheck?: boolean | null;
+  provider?: string | null;
+  didYouMean?: string | null;
+  retryable?: boolean;
+}
+
+export type AnyInput = SearchInput | FetchInput | SerpInput | MapsInput | AiInput | EmailInput;
+
 export interface EngineContext {
   apiKey?: string;
   keys?: KeyEntry[];
@@ -106,15 +202,20 @@ export interface EngineMeta {
   extraFields?: { key: string; label: string; required?: boolean }[];
   notes?: string;
   defaultEnabled?: boolean;
+  /** AI answer platforms this engine serves (ai capability only). */
+  aiPlatforms?: string[];
 }
 
 export interface EngineAdapter {
   meta: EngineMeta;
   supportsSearchTime?(input: SearchInput, ctx: EngineContext): boolean;
-  estimateCost?(kind: Capability, input: SearchInput | FetchInput | SerpInput): number;
+  estimateCost?(kind: Capability, input: AnyInput): number;
   search?(input: SearchInput, ctx: EngineContext): Promise<SearchOutcome>;
   fetchUrl?(input: FetchInput, ctx: EngineContext): Promise<string>;
   serp?(input: SerpInput, ctx: EngineContext): Promise<SerpOutcome>;
+  maps?(input: MapsInput, ctx: EngineContext): Promise<MapsOutcome>;
+  aiAnswer?(input: AiInput, ctx: EngineContext): Promise<AiOutcome>;
+  verifyEmail?(input: EmailInput, ctx: EngineContext): Promise<EmailOutcome>;
   remoteQuota?(ctx: EngineContext): Promise<RemoteQuota>;
   checkKeyBalance?(entry: KeyEntry, ctx: EngineContext): Promise<KeyBalance>;
 }
@@ -150,6 +251,24 @@ export interface SerpResponse extends SerpOutcome {
   attempts: Attempt[];
 }
 
+export interface MapsResponse extends MapsOutcome {
+  engine: string;
+  coalesced?: boolean;
+  attempts: Attempt[];
+}
+
+export interface AiResponse extends AiOutcome {
+  engine: string;
+  coalesced?: boolean;
+  attempts: Attempt[];
+}
+
+export interface EmailResponse extends EmailOutcome {
+  engine: string;
+  coalesced?: boolean;
+  attempts: Attempt[];
+}
+
 export interface TestResult {
   ok: boolean;
   ms: number;
@@ -173,5 +292,9 @@ export interface HistoryRecord {
     items?: SearchItem[];
     organic?: SerpOrganicItem[];
     markdown?: string;
+    places?: MapsPlace[];
+    answer?: string;
+    citations?: AiCitation[];
+    email?: EmailOutcome;
   };
 }

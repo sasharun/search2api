@@ -2,13 +2,13 @@ import { Hono } from "hono";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import type { Capability, EngineAdapter, KeyEntry, SearchItem, SerpOrganicItem, TestResult } from "../types.js";
+import type { AiOutcome, Capability, EmailOutcome, EngineAdapter, KeyEntry, MapsPlace, SearchItem, SerpOrganicItem, TestResult } from "../types.js";
 import { makeKeyId, syncEngineKeys, type EngineConfig, type PolyConfig } from "../config.js";
 import type { HistoryEntry } from "../history.js";
 import type { StatusRow } from "../status.js";
 import { maskExtraValue, maskKey } from "../status.js";
 import { clearKeyCooldown, splitKeys, validateProxyUrl } from "../engines/base.js";
-import { RouterError, type RouterErrorCode, type SearchRouter } from "../router.js";
+import { MAX_EMAIL_BATCH, RouterError, type RouterErrorCode, type SearchRouter } from "../router.js";
 import { VERSION } from "../version.js";
 
 const staticDir = fileURLToPath(new URL("../../static/", import.meta.url));
@@ -17,6 +17,7 @@ const SVG_LOGOS: Record<string, string> = {
   keenable: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#10b981"/><stop offset="1" stop-color="#06b6d4"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><path d="M20 16h7v14l13-14h9L34 31l16 17h-9L27 33v15h-7V16z" fill="#fff"/></svg>`,
   serper: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2563eb"/><stop offset="1" stop-color="#38bdf8"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="43" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="30" fill="#fff">S</text></svg>`,
   apify: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#f97316"/><stop offset="1" stop-color="#ec4899"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="43" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="28" fill="#fff">Ap</text></svg>`,
+  searlo: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0f766e"/><stop offset="1" stop-color="#22c55e"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="43" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="28" fill="#fff">Sl</text></svg>`,
   serpapi: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c3aed"/><stop offset="1" stop-color="#0ea5e9"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><text x="32" y="42" text-anchor="middle" font-family="system-ui,sans-serif" font-weight="800" font-size="24" fill="#fff">SA</text></svg>`,
 };
 
@@ -76,6 +77,35 @@ function formatSerpMarkdown(engine: string, organic: SerpOrganicItem[], attempts
   return `<!-- serp via ${engine}${note} -->\n${blocks.join("\n\n---\n\n")}`;
 }
 
+function failNote(attempts: { engine: string; ok: boolean; error?: string }[]): string {
+  const failed = attempts.filter((a) => !a.ok).map((a) => `${a.engine}: ${a.error ?? "failed"}`);
+  return failed.length ? ` (fallback after: ${failed.join(" | ")})` : "";
+}
+
+export function formatMapsMarkdown(engine: string, places: MapsPlace[], attempts: { engine: string; ok: boolean; error?: string }[]): string {
+  const blocks = places.map((p) => {
+    const parts = [`#${p.position} ${p.title}${p.category ? ` (${p.category})` : ""}`];
+    if (p.address) parts.push(`Address: ${p.address}`);
+    if (p.rating !== undefined) parts.push(`Rating: ${p.rating}${p.reviews !== undefined ? ` (${p.reviews} reviews)` : ""}`);
+    if (p.phone) parts.push(`Phone: ${p.phone}`);
+    if (p.website) parts.push(`Website: ${p.website}`);
+    if (p.openState) parts.push(`Hours: ${p.openState}`);
+    else if (typeof p.openNow === "boolean") parts.push(`Open now: ${p.openNow ? "yes" : "no"}`);
+    if (p.lat !== undefined && p.lng !== undefined) parts.push(`Location: ${p.lat},${p.lng}`);
+    return parts.join("\n");
+  });
+  return `<!-- maps via ${engine}${failNote(attempts)} -->\n${blocks.join("\n\n---\n\n")}`;
+}
+
+export function formatAiMarkdown(engine: string, r: AiOutcome, attempts: { engine: string; ok: boolean; error?: string }[]): string {
+  const cites = r.citations.map((c, i) => `[${i + 1}] ${c.title ? `${c.title} — ` : ""}${c.url}`);
+  return `<!-- ai answer from ${r.platform} via ${engine}${failNote(attempts)} -->\n${r.answerMarkdown}${cites.length ? `\n\nSources:\n${cites.join("\n")}` : ""}`;
+}
+
+function parseNum(v: unknown, min: number, max: number): number | undefined {
+  return typeof v === "number" && Number.isFinite(v) ? Math.max(min, Math.min(max, Math.round(v))) : undefined;
+}
+
 function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
   return {
     version: 1,
@@ -89,6 +119,9 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
         searchEnabled: e.searchEnabled !== false,
         fetchEnabled: e.fetchEnabled !== false,
         serpEnabled: e.serpEnabled !== false,
+        mapsEnabled: e.mapsEnabled === true,
+        aiEnabled: e.aiEnabled === true,
+        emailEnabled: e.emailEnabled === true,
         hasKey: enabledCount > 0,
         keyCount: keys.length,
         enabledKeyCount: enabledCount,
@@ -105,6 +138,15 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
     }),
     fetchOrder: cfg.fetchOrder,
     serpOrder: cfg.serpOrder ?? [],
+    mapsOrder: cfg.mapsOrder ?? [],
+    aiOrder: cfg.aiOrder ?? [],
+    emailOrder: cfg.emailOrder ?? [],
+    aiPlatformOrder: cfg.aiPlatformOrder ?? {},
+    aiPlatforms: [...new Set(adapters.flatMap((a) => a.meta.aiPlatforms ?? []))].map((id) => ({
+      id,
+      enabled: cfg.settings.aiPlatforms?.[id] !== false,
+      engines: adapters.filter((a) => a.meta.aiPlatforms?.includes(id)).map((a) => a.meta.id),
+    })),
     settings: {
       port: cfg.settings.port,
       tokenSet: Boolean(cfg.settings.token),
@@ -115,11 +157,25 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
       searchTimeoutSec: cfg.settings.searchTimeoutSec ?? 20,
       fetchTimeoutSec: cfg.settings.fetchTimeoutSec ?? 45,
       serpTimeoutSec: cfg.settings.serpTimeoutSec ?? 90,
+      mapsTimeoutSec: cfg.settings.mapsTimeoutSec ?? 30,
+      aiTimeoutSec: cfg.settings.aiTimeoutSec ?? 120,
+      emailTimeoutSec: cfg.settings.emailTimeoutSec ?? 60,
+      aiPlatforms: cfg.settings.aiPlatforms ?? {},
       monthlyLimits: cfg.settings.monthlyLimits,
       dailyLimits: cfg.settings.dailyLimits ?? {},
     },
     enginesMeta: adapters.map((a) => a.meta),
   };
+}
+
+function defaultTestArg(kind: Capability): string {
+  switch (kind) {
+    case "fetch": return "https://example.com";
+    case "maps": return "coffee";
+    case "ai": return "gemini:What is the capital of France?";
+    case "email": return "support@github.com";
+    default: return "Python 3.13 release notes";
+  }
 }
 
 function cloneConfig(cfg: PolyConfig): PolyConfig {
@@ -286,6 +342,114 @@ export function buildWebApp(deps: WebDeps) {
     }
   });
 
+  const providerOf = (body: any): string | undefined => {
+    const provider = typeof body?.provider === "string" ? body.provider.trim() : typeof body?.engine === "string" ? body.engine.trim() : "";
+    return provider && provider !== "auto" ? provider : undefined;
+  };
+  const routerFail = (c: any, err: unknown, started: number, extra: Record<string, unknown> = {}) => {
+    const code: RouterErrorCode = err instanceof RouterError ? err.code : "UPSTREAM_FAILURE";
+    const attempts = err instanceof RouterError ? err.attempts : [];
+    const message = err instanceof Error ? err.message : String(err);
+    return c.json({ ok: false, code, error: message, attempts, ms: Date.now() - started, ...extra }, routerStatus(code));
+  };
+
+  // Google Maps / local business search: normalized places list.
+  app.post("/api/v1/maps", async (c) => {
+    const body: any = await c.req.json().catch(() => null);
+    const query = typeof body?.query === "string" ? body.query.trim() : typeof body?.q === "string" ? body.q.trim() : "";
+    if (!query) return c.json({ ok: false, code: "INVALID_INPUT", error: "query 不能为空" }, 400);
+    const gl = typeof body?.gl === "string" && body.gl.trim() ? body.gl.trim().toLowerCase() : "us";
+    const hl = typeof body?.hl === "string" && body.hl.trim() ? body.hl.trim().toLowerCase() : "en";
+    const ll = typeof body?.ll === "string" && body.ll.trim() ? body.ll.trim() : undefined;
+    const location = typeof body?.location === "string" && body.location.trim() ? body.location.trim() : undefined;
+    const num = parseNum(body?.num, 1, 20);
+    const page = parseNum(body?.page, 1, 100) ?? 1;
+    const started = Date.now();
+    try {
+      const res = await deps.router.maps({ query, ll, location, gl, hl, num, page }, { onlyEngine: providerOf(body), signal: c.req.raw.signal });
+      return c.json({
+        ok: true,
+        engine: res.engine,
+        query,
+        ...(ll ? { ll } : {}),
+        ...(res.ll ? { searchedLl: res.ll } : {}),
+        ...(location ? { location } : {}),
+        gl,
+        hl,
+        page,
+        places: res.places,
+        markdown: formatMapsMarkdown(res.engine, res.places, res.attempts),
+        attempts: res.attempts,
+        ms: Date.now() - started,
+      });
+    } catch (err) {
+      return routerFail(c, err, started);
+    }
+  });
+
+  // AI assistant answers (ChatGPT / Copilot / Gemini ...), ~15-60 s each.
+  app.post("/api/v1/ai", async (c) => {
+    const body: any = await c.req.json().catch(() => null);
+    const query = typeof body?.query === "string" ? body.query.trim() : typeof body?.q === "string" ? body.q.trim() : typeof body?.prompt === "string" ? body.prompt.trim() : "";
+    if (!query) return c.json({ ok: false, code: "INVALID_INPUT", error: "query 不能为空" }, 400);
+    const platform = typeof body?.platform === "string" && body.platform.trim() ? body.platform.trim().toLowerCase() : "chatgpt";
+    const gl = typeof body?.gl === "string" && body.gl.trim() ? body.gl.trim().toLowerCase() : undefined;
+    const hl = typeof body?.hl === "string" && body.hl.trim() ? body.hl.trim().toLowerCase() : undefined;
+    const started = Date.now();
+    try {
+      const res = await deps.router.aiAnswer({ query, platform, gl, hl }, { onlyEngine: providerOf(body), signal: c.req.raw.signal });
+      return c.json({
+        ok: true,
+        engine: res.engine,
+        query,
+        platform: res.platform,
+        model: res.model ?? "",
+        answer: res.answer,
+        answerMarkdown: res.answerMarkdown,
+        citations: res.citations,
+        ...(res.related ? { related: res.related } : {}),
+        ...(res.complete !== undefined ? { complete: res.complete } : {}),
+        markdown: formatAiMarkdown(res.engine, res, res.attempts),
+        attempts: res.attempts,
+        ms: Date.now() - started,
+      });
+    } catch (err) {
+      return routerFail(c, err, started, { platform });
+    }
+  });
+
+  app.get("/api/v1/ai/platforms", (c) => c.json({ ok: true, platforms: deps.router.aiPlatforms() }));
+
+  // Email verification: {email} or {emails:[...]} (batch up to MAX_EMAIL_BATCH).
+  app.post("/api/v1/email/verify", async (c) => {
+    const body: any = await c.req.json().catch(() => null);
+    const started = Date.now();
+    const onlyEngine = providerOf(body);
+    if (Array.isArray(body?.emails)) {
+      if (body.emails.length > MAX_EMAIL_BATCH) return c.json({ ok: false, code: "INVALID_INPUT", error: `一次最多验证 ${MAX_EMAIL_BATCH} 个邮箱` }, 400);
+      try {
+        const results = await deps.router.verifyEmails(body.emails, { onlyEngine, signal: c.req.raw.signal });
+        const summary: Record<string, number> = {};
+        for (const r of results) {
+          const k = r.ok ? r.status : "failed";
+          summary[k] = (summary[k] ?? 0) + 1;
+        }
+        return c.json({ ok: results.some((r) => r.ok), count: results.length, summary, results, ms: Date.now() - started });
+      } catch (err) {
+        return routerFail(c, err, started);
+      }
+    }
+    const email = typeof body?.email === "string" ? body.email.trim() : "";
+    if (!email) return c.json({ ok: false, code: "INVALID_INPUT", error: "email 不能为空（批量请用 emails 数组）" }, 400);
+    try {
+      const res = await deps.router.verifyEmail({ email }, { onlyEngine, signal: c.req.raw.signal });
+      const { engine, attempts, coalesced, ...result } = res;
+      return c.json({ ok: true, engine, ...(result as EmailOutcome), attempts, ms: Date.now() - started });
+    } catch (err) {
+      return routerFail(c, err, started, { email });
+    }
+  });
+
   // --- Fine-grained Routing API (separate Search / Fetch / SERP panels, no cross-tab overwrite) ---
   app.put("/api/routing", async (c) => {
     const body: any = await c.req.json().catch(() => null);
@@ -316,6 +480,34 @@ export function buildWebApp(deps: WebDeps) {
       next.serpOrder = [...new Set(so)];
     }
 
+    for (const [field, cap] of [["mapsOrder", "maps"], ["aiOrder", "ai"], ["emailOrder", "email"]] as const) {
+      if (!Array.isArray(body[field])) continue;
+      const capable = new Set(deps.adapters.filter((a) => a.meta.capabilities.includes(cap)).map((a) => a.meta.id));
+      const list: string[] = body[field].filter((id: unknown): id is string => typeof id === "string" && capable.has(id));
+      for (const id of next[field] ?? []) if (!list.includes(id)) list.push(id);
+      next[field] = [...new Set(list)];
+    }
+
+    if (body.aiPlatformOrder && typeof body.aiPlatformOrder === "object" && !Array.isArray(body.aiPlatformOrder)) {
+      const map = { ...(next.aiPlatformOrder ?? {}) };
+      for (const [platform, list] of Object.entries(body.aiPlatformOrder as Record<string, unknown>)) {
+        const serving = new Set(deps.adapters.filter((a) => a.meta.aiPlatforms?.includes(platform)).map((a) => a.meta.id));
+        if (!serving.size) return c.json({ error: `未知 AI 平台: ${platform}` }, 400);
+        if (list === null || (Array.isArray(list) && list.length === 0)) delete map[platform];
+        else if (Array.isArray(list)) map[platform] = [...new Set(list.filter((id): id is string => typeof id === "string" && serving.has(id)))];
+      }
+      if (Object.keys(map).length) next.aiPlatformOrder = map;
+      else delete next.aiPlatformOrder;
+    }
+
+    if (body.aiPlatform && typeof body.aiPlatform === "object") {
+      const { platform, enabled } = body.aiPlatform;
+      if (typeof platform !== "string" || typeof enabled !== "boolean" || !deps.adapters.some((a) => a.meta.aiPlatforms?.includes(platform))) {
+        return c.json({ error: "无效的 AI 平台开关参数" }, 400);
+      }
+      next.settings.aiPlatforms = { ...(next.settings.aiPlatforms ?? {}), [platform]: enabled };
+    }
+
     if (body.toggle && typeof body.toggle === "object") {
       const { id, kind, enabled } = body.toggle;
       const eng = byId.get(id);
@@ -332,10 +524,13 @@ export function buildWebApp(deps: WebDeps) {
       } else if (kind === "serp") {
         eng.serpEnabled = enabled;
         if (enabled) eng.enabled = true;
+      } else if (kind === "maps" || kind === "ai" || kind === "email") {
+        eng[`${kind}Enabled` as "mapsEnabled" | "aiEnabled" | "emailEnabled"] = enabled;
+        if (enabled) eng.enabled = true;
       } else {
         eng.enabled = enabled;
       }
-      if (!eng.searchEnabled && !eng.fetchEnabled && !eng.serpEnabled) {
+      if (!eng.searchEnabled && !eng.fetchEnabled && !eng.serpEnabled && !eng.mapsEnabled && !eng.aiEnabled && !eng.emailEnabled) {
         eng.enabled = false;
       }
     }
@@ -393,7 +588,12 @@ export function buildWebApp(deps: WebDeps) {
       }
       next.settings.requestTimeoutMs = v;
     }
-    for (const field of ["searchTimeoutSec", "fetchTimeoutSec", "serpTimeoutSec"] as const) {
+    if (body.aiPlatforms && typeof body.aiPlatforms === "object" && !Array.isArray(body.aiPlatforms)) {
+      const merged = { ...(next.settings.aiPlatforms ?? {}) };
+      for (const [k, v] of Object.entries(body.aiPlatforms)) if (/^[a-z0-9_-]{1,32}$/.test(k) && typeof v === "boolean") merged[k] = v;
+      next.settings.aiPlatforms = merged;
+    }
+    for (const field of ["searchTimeoutSec", "fetchTimeoutSec", "serpTimeoutSec", "mapsTimeoutSec", "aiTimeoutSec", "emailTimeoutSec"] as const) {
       if (Object.hasOwn(body, field)) {
         const v = Number(body[field]);
         if (!Number.isInteger(v) || v < 5 || v > 300) {
@@ -537,16 +737,16 @@ export function buildWebApp(deps: WebDeps) {
     const adapter = deps.adapters.find((a) => a.meta.id === engineId);
     if (!adapter) return c.json({ error: "未知平台" }, 404);
     const kind: Capability =
-      body?.kind === "fetch"
-        ? "fetch"
-        : body?.kind === "serp"
-          ? "serp"
-          : adapter.search
-            ? "search"
-            : adapter.serp
-              ? "serp"
+      ["fetch", "serp", "maps", "ai", "email", "search"].includes(body?.kind)
+        ? body.kind
+        : adapter.search
+          ? "search"
+          : adapter.serp
+            ? "serp"
+            : adapter.maps
+              ? "maps"
               : "fetch";
-    const arg = String(body?.arg ?? (kind === "fetch" ? "https://example.com" : "Python 3.13 release notes"));
+    const arg = String(body?.arg ?? defaultTestArg(kind));
     const res = await deps.testEngine(engineId, kind, arg, c.req.raw.signal, keyId);
     return c.json(res);
   });
@@ -617,6 +817,10 @@ export function buildWebApp(deps: WebDeps) {
             typeof e.searchEnabled === "boolean" ? e.searchEnabled : prev?.searchEnabled ?? enabled,
           fetchEnabled:
             typeof e.fetchEnabled === "boolean" ? e.fetchEnabled : prev?.fetchEnabled ?? enabled,
+          serpEnabled: typeof e.serpEnabled === "boolean" ? e.serpEnabled : prev?.serpEnabled,
+          mapsEnabled: typeof e.mapsEnabled === "boolean" ? e.mapsEnabled : prev?.mapsEnabled,
+          aiEnabled: typeof e.aiEnabled === "boolean" ? e.aiEnabled : prev?.aiEnabled,
+          emailEnabled: typeof e.emailEnabled === "boolean" ? e.emailEnabled : prev?.emailEnabled,
           apiKey:
             e.apiKey === null
               ? undefined
@@ -689,7 +893,17 @@ export function buildWebApp(deps: WebDeps) {
     else if (typeof body.settings?.token === "string") settings.token = body.settings.token.trim();
 
     const requiresRestart = settings.token !== cfg.settings.token || settings.port !== cfg.settings.port;
-    deps.saveConfig({ version: 1, engines: merged, fetchOrder: [...new Set(fo)], settings });
+    deps.saveConfig({
+      version: 1,
+      engines: merged,
+      fetchOrder: [...new Set(fo)],
+      serpOrder: cfg.serpOrder,
+      mapsOrder: cfg.mapsOrder,
+      aiOrder: cfg.aiOrder,
+      emailOrder: cfg.emailOrder,
+      ...(cfg.aiPlatformOrder ? { aiPlatformOrder: cfg.aiPlatformOrder } : {}),
+      settings,
+    });
     return c.json({ ok: true, requiresRestart, config: publicConfig(deps.getConfig(), deps.adapters) });
   });
 
@@ -724,13 +938,11 @@ export function buildWebApp(deps: WebDeps) {
   app.post("/api/test", async (c) => {
     const body: any = await c.req.json().catch(() => null);
     const id = body?.id;
-    const kind: Capability = body?.kind === "fetch" ? "fetch" : body?.kind === "serp" ? "serp" : "search";
+    const kind: Capability = ["fetch", "serp", "maps", "ai", "email"].includes(body?.kind) ? body.kind : "search";
     if (typeof id !== "string" || !deps.adapters.some((a) => a.meta.id === id)) {
       return c.json({ error: "未知引擎" }, 400);
     }
-    const arg = String(
-      body?.arg ?? (kind === "fetch" ? "https://example.com" : "Python 3.13 release notes"),
-    );
+    const arg = String(body?.arg ?? defaultTestArg(kind));
     return c.json(await deps.testEngine(id, kind, arg, c.req.raw.signal, typeof body?.keyId === "string" ? body.keyId : undefined));
   });
 

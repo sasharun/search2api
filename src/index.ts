@@ -17,6 +17,12 @@ import {
   DEFAULT_SEARCH_ENABLED,
   DEFAULT_FETCH_ENABLED,
   DEFAULT_SERP_ENABLED,
+  DEFAULT_MAPS_ENABLED,
+  DEFAULT_AI_ENABLED,
+  DEFAULT_EMAIL_ENABLED,
+  MAPS_ORDER,
+  AI_ORDER,
+  EMAIL_ORDER,
   KNOWN_IDS,
 } from "./engines/index.js";
 import { UsageStore } from "./usage.js";
@@ -130,10 +136,16 @@ async function main(): Promise<void> {
     searchOrder: SEARCH_ORDER,
     fetchOrder: FETCH_ORDER,
     serpOrder: SERP_ORDER,
+    mapsOrder: MAPS_ORDER,
+    aiOrder: AI_ORDER,
+    emailOrder: EMAIL_ORDER,
     defaultEnabled: DEFAULT_ENABLED,
     defaultSearchEnabled: DEFAULT_SEARCH_ENABLED,
     defaultFetchEnabled: DEFAULT_FETCH_ENABLED,
     defaultSerpEnabled: DEFAULT_SERP_ENABLED,
+    defaultMapsEnabled: DEFAULT_MAPS_ENABLED,
+    defaultAiEnabled: DEFAULT_AI_ENABLED,
+    defaultEmailEnabled: DEFAULT_EMAIL_ENABLED,
     requiredKeyIds: ADAPTERS.filter((a) => a.meta.keyless === "no").map((a) => a.meta.id),
   };
   let cfg = store.load(defaults);
@@ -161,8 +173,31 @@ async function main(): Promise<void> {
     if (kind === "search" && !adapter.search) return { ok: false, ms: 0, error: "该引擎不支持 Search" };
     if (kind === "fetch" && !adapter.fetchUrl) return { ok: false, ms: 0, error: "该引擎不支持 Fetch" };
     if (kind === "serp" && !adapter.serp) return { ok: false, ms: 0, error: "该引擎不支持 SERP" };
+    if (kind === "maps" && !adapter.maps) return { ok: false, ms: 0, error: "该引擎不支持 Maps" };
+    if (kind === "ai" && !adapter.aiAnswer) return { ok: false, ms: 0, error: "该引擎不支持 AI 答案" };
+    if (kind === "email" && !adapter.verifyEmail) return { ok: false, ms: 0, error: "该引擎不支持邮箱验证" };
     const start = Date.now();
     try {
+      if (kind === "maps") {
+        const out = await router.maps({ query: arg || "coffee", ll: "@37.3382,-121.8863,13z", num: 5 }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return {
+          ok: true,
+          ms: Date.now() - start,
+          count: out.places.length,
+          preview: out.places.slice(0, 5).map((p) => `#${p.position} ${p.title}${p.rating ? ` ★${p.rating}` : ""} — ${p.address ?? ""}`).join("\n"),
+        };
+      }
+      if (kind === "ai") {
+        // arg may be "platform:prompt"; default Gemini (cheapest AI answer).
+        const m = /^(chatgpt|copilot|gemini|perplexity|google_ai_mode):(.*)$/i.exec(arg || "");
+        const platform = m ? m[1].toLowerCase() : adapter.meta.aiPlatforms?.includes("gemini") ? "gemini" : adapter.meta.aiPlatforms?.[0] ?? "chatgpt";
+        const out = await router.aiAnswer({ query: (m ? m[2] : arg).trim() || "What is the capital of France?", platform }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return { ok: true, ms: Date.now() - start, chars: out.answerMarkdown.length, count: out.citations.length, preview: `[${out.platform}] ${out.answerMarkdown.slice(0, 400)}` };
+      }
+      if (kind === "email") {
+        const out = await router.verifyEmail({ email: arg || "support@github.com" }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return { ok: true, ms: Date.now() - start, count: 1, preview: `${out.email}: ${out.status}${out.score != null ? ` (score ${out.score})` : ""}${out.reason ? ` — ${out.reason}` : ""}` };
+      }
       if (kind === "search") {
         const out = await router.search({ query: arg || "Python 3.13 release notes", numResults: 3 }, { onlyEngine: id, onlyKeyId: keyId, signal });
         return {
@@ -266,7 +301,7 @@ async function main(): Promise<void> {
 
   if (args.http) {
     console.error(
-      `[search2api] v${VERSION} — REST: http://${host}:${port}/api/v1/{search,fetch,serp} | MCP: http://${host}:${port}/mcp` +
+      `[search2api] v${VERSION} — REST: http://${host}:${port}/api/v1/{search,fetch,serp,maps,ai,email/verify} | MCP: http://${host}:${port}/mcp` +
         (token ? " (Bearer token required)" : ""),
     );
   } else {

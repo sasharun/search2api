@@ -46,6 +46,19 @@ export interface StatusRow {
   searchPosition: number;
   fetchPosition: number;
   serpPosition: number;
+  mapsEnabled: boolean;
+  aiEnabled: boolean;
+  emailEnabled: boolean;
+  mapsAvailable: boolean;
+  aiAvailable: boolean;
+  emailAvailable: boolean;
+  mapsEligible: boolean;
+  aiEligible: boolean;
+  emailEligible: boolean;
+  mapsPosition: number;
+  aiPosition: number;
+  emailPosition: number;
+  aiPlatforms: string[];
   hasKey: boolean;
   keyCount: number;
   enabledKeyCount: number;
@@ -174,6 +187,11 @@ export async function buildStatus(
   const searchPos = new Map(cfg.engines.map((e, i) => [e.id, i] as const));
   const fetchPos = new Map(cfg.fetchOrder.map((id, i) => [id, i] as const));
   const serpPos = new Map((cfg.serpOrder ?? []).map((id, i) => [id, i] as const));
+  const extraPos = {
+    maps: new Map((cfg.mapsOrder ?? []).map((id, i) => [id, i] as const)),
+    ai: new Map((cfg.aiOrder ?? []).map((id, i) => [id, i] as const)),
+    email: new Map((cfg.emailOrder ?? []).map((id, i) => [id, i] as const)),
+  };
 
   const rows = adapters.map(async (adapter): Promise<StatusRow> => {
     const meta = adapter.meta;
@@ -214,6 +232,19 @@ export async function buildStatus(
     const searchAvailable = meta.capabilities.includes("search") && hasAvailableCredentials(adapter, e, "search");
     const fetchAvailable = meta.capabilities.includes("fetch") && hasAvailableCredentials(adapter, e, "fetch");
     const serpAvailable = meta.capabilities.includes("serp") && hasAvailableCredentials(adapter, e, "serp");
+    const extra = Object.fromEntries(
+      (["maps", "ai", "email"] as const).flatMap((k) => {
+        const supported = meta.capabilities.includes(k);
+        const en = supported && isCapabilityEnabled(e, k);
+        const av = supported && hasAvailableCredentials(adapter, e, k);
+        return [
+          [`${k}Enabled`, en],
+          [`${k}Available`, av],
+          [`${k}Eligible`, en && av],
+          [`${k}Position`, extraPos[k].has(meta.id) ? (extraPos[k].get(meta.id) as number) : -1],
+        ];
+      }),
+    ) as Pick<StatusRow, "mapsEnabled" | "aiEnabled" | "emailEnabled" | "mapsAvailable" | "aiAvailable" | "emailAvailable" | "mapsEligible" | "aiEligible" | "emailEligible" | "mapsPosition" | "aiPosition" | "emailPosition">;
 
     return {
       id: meta.id,
@@ -239,6 +270,8 @@ export async function buildStatus(
       searchPosition: searchPos.get(meta.id) ?? -1,
       fetchPosition: fetchPos.has(meta.id) ? (fetchPos.get(meta.id) as number) : -1,
       serpPosition: serpPos.has(meta.id) ? (serpPos.get(meta.id) as number) : -1,
+      ...extra,
+      aiPlatforms: meta.aiPlatforms ?? [],
       hasKey,
       keyCount: keyEntries.length,
       enabledKeyCount: enabledKeys.length,

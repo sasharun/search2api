@@ -12,6 +12,9 @@ export interface EngineConfig {
   searchEnabled?: boolean;
   fetchEnabled?: boolean;
   serpEnabled?: boolean;
+  mapsEnabled?: boolean;
+  aiEnabled?: boolean;
+  emailEnabled?: boolean;
   /** Legacy comma-separated key string; auto-migrated into `keys` and kept in sync for backward compatibility. */
   apiKey?: string;
   /** Structured per-key pool with individual label, toggle, proxy, optional baseUrl, and cached balance. */
@@ -31,6 +34,12 @@ export interface Settings {
   searchTimeoutSec?: number;
   fetchTimeoutSec?: number;
   serpTimeoutSec?: number;
+  /** Maps / AI answer / email verification total timeouts in seconds (5..300). AI answers take ~15-60s. */
+  mapsTimeoutSec?: number;
+  aiTimeoutSec?: number;
+  emailTimeoutSec?: number;
+  /** Per AI platform switch (chatgpt, copilot, gemini, ...); missing = enabled. */
+  aiPlatforms?: Record<string, boolean>;
   defaultNumResults?: number | null;
 }
 
@@ -39,6 +48,11 @@ export interface PolyConfig {
   engines: EngineConfig[];
   fetchOrder: string[];
   serpOrder?: string[];
+  mapsOrder?: string[];
+  aiOrder?: string[];
+  emailOrder?: string[];
+  /** Optional per-platform AI engine order; a platform without an entry uses aiOrder. */
+  aiPlatformOrder?: Record<string, string[]>;
   settings: Settings;
 }
 
@@ -57,10 +71,16 @@ export interface ConfigDefaults {
   searchOrder: string[];
   fetchOrder: string[];
   serpOrder?: string[];
+  mapsOrder?: string[];
+  aiOrder?: string[];
+  emailOrder?: string[];
   defaultEnabled: Record<string, boolean>;
   defaultSearchEnabled?: Record<string, boolean>;
   defaultFetchEnabled?: Record<string, boolean>;
   defaultSerpEnabled?: Record<string, boolean>;
+  defaultMapsEnabled?: Record<string, boolean>;
+  defaultAiEnabled?: Record<string, boolean>;
+  defaultEmailEnabled?: Record<string, boolean>;
   requiredKeyIds?: string[];
 }
 
@@ -131,6 +151,9 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
             searchEnabled: typeof e.searchEnabled === "boolean" ? e.searchEnabled : enabled,
             fetchEnabled: typeof e.fetchEnabled === "boolean" ? e.fetchEnabled : enabled,
             serpEnabled: typeof e.serpEnabled === "boolean" ? e.serpEnabled : d.defaultSerpEnabled?.[e.id] ?? enabled,
+            mapsEnabled: typeof e.mapsEnabled === "boolean" ? e.mapsEnabled : d.defaultMapsEnabled?.[e.id] ?? false,
+            aiEnabled: typeof e.aiEnabled === "boolean" ? e.aiEnabled : d.defaultAiEnabled?.[e.id] ?? false,
+            emailEnabled: typeof e.emailEnabled === "boolean" ? e.emailEnabled : d.defaultEmailEnabled?.[e.id] ?? false,
             apiKey: typeof e.apiKey === "string" && e.apiKey.trim() ? e.apiKey.trim() : undefined,
             keys: Array.isArray(e.keys) ? e.keys : undefined,
             extra:
@@ -154,6 +177,9 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
           searchEnabled: d.defaultSearchEnabled?.[id] ?? enabled,
           fetchEnabled: d.defaultFetchEnabled?.[id] ?? enabled,
           serpEnabled: d.defaultSerpEnabled?.[id] ?? false,
+          mapsEnabled: d.defaultMapsEnabled?.[id] ?? false,
+          aiEnabled: d.defaultAiEnabled?.[id] ?? false,
+          emailEnabled: d.defaultEmailEnabled?.[id] ?? false,
         }),
       );
     }
@@ -174,6 +200,28 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
     : [];
   for (const id of defaultSerpOrder) {
     if (!so.includes(id)) so.push(id);
+  }
+
+  const normalizeOrder = (rawOrder: unknown, defaults: string[]): string[] => {
+    const allowed = new Set(defaults);
+    const out: string[] = Array.isArray(rawOrder)
+      ? rawOrder.filter((id: unknown): id is string => typeof id === "string" && allowed.has(id))
+      : [];
+    for (const id of defaults) if (!out.includes(id)) out.push(id);
+    return [...new Set(out)];
+  };
+  const mapsOrder = normalizeOrder((raw as any)?.mapsOrder, d.mapsOrder ?? []);
+  const aiOrder = normalizeOrder((raw as any)?.aiOrder, d.aiOrder ?? []);
+  const emailOrder = normalizeOrder((raw as any)?.emailOrder, d.emailOrder ?? []);
+  const rawPlatformOrder = (raw as any)?.aiPlatformOrder;
+  const aiPlatformOrder: Record<string, string[]> = {};
+  if (rawPlatformOrder && typeof rawPlatformOrder === "object" && !Array.isArray(rawPlatformOrder)) {
+    const allowed = new Set(d.aiOrder ?? []);
+    for (const [platform, list] of Object.entries(rawPlatformOrder)) {
+      if (!/^[a-z0-9_-]{1,32}$/.test(platform) || !Array.isArray(list)) continue;
+      const clean = [...new Set(list.filter((id: unknown): id is string => typeof id === "string" && allowed.has(id)))];
+      if (clean.length) aiPlatformOrder[platform] = clean;
+    }
   }
 
   const seen = new Set<string>();
@@ -211,6 +259,10 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
     engines,
     fetchOrder: fo,
     serpOrder: so,
+    mapsOrder,
+    aiOrder,
+    emailOrder,
+    ...(Object.keys(aiPlatformOrder).length ? { aiPlatformOrder } : {}),
     settings: {
       port: Number.isInteger(s.port) && s.port >= 1024 && s.port <= 65535 ? s.port : 6277,
       token: typeof s.token === "string" ? s.token : "",
@@ -230,6 +282,14 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
       searchTimeoutSec: clampSec(s.searchTimeoutSec, 20),
       fetchTimeoutSec: clampSec(s.fetchTimeoutSec, Math.round(legacyTimeoutMs / 1000)),
       serpTimeoutSec: clampSec(s.serpTimeoutSec, 90),
+      mapsTimeoutSec: clampSec(s.mapsTimeoutSec, 30),
+      aiTimeoutSec: clampSec(s.aiTimeoutSec, 120),
+      emailTimeoutSec: clampSec(s.emailTimeoutSec, 60),
+      aiPlatforms: Object.fromEntries(
+        Object.entries(s.aiPlatforms && typeof s.aiPlatforms === "object" && !Array.isArray(s.aiPlatforms) ? s.aiPlatforms : {}).filter(
+          ([k, v]) => /^[a-z0-9_-]{1,32}$/.test(k) && typeof v === "boolean",
+        ),
+      ) as Record<string, boolean>,
     },
   };
 }

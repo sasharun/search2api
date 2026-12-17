@@ -1,4 +1,4 @@
-import type { Capability, EngineAdapter, EngineContext, FetchInput, RemoteQuota, SearchInput, SerpInput } from './types.js';
+import type { AnyInput, Capability, EngineAdapter, EngineContext, RemoteQuota } from './types.js';
 import type { EngineUsage, UsageStore } from './usage.js';
 import type { PolyConfig } from './config.js';
 
@@ -26,7 +26,7 @@ export interface QuotaStatus {
   timeZone?: string;
 }
 
-export function requestCost(adapter: EngineAdapter, kind: Capability, input: SearchInput | FetchInput | SerpInput): number {
+export function requestCost(adapter: EngineAdapter, kind: Capability, input: AnyInput): number {
   const value = adapter.estimateCost?.(kind, input) ?? adapter.meta.quota?.costs?.[kind] ?? 1;
   return Number.isFinite(value) && value >= 0 ? value : 1;
 }
@@ -38,10 +38,10 @@ export function quotaStatus(adapter: EngineAdapter, ctx: EngineContext, cfg: Pol
   if (period === 'ip' || !ctx.apiKey) {
     const count = usage.get(adapter.meta.id);
     // Successful calls observed by this installation, never the shared IP balance.
-    return { period, unit: 'requests', limit: null, used: count.search + count.fetch + (count.serp ?? 0), source: 'local', estimated: false };
+    return { period, unit: 'requests', limit: null, used: totalCallsOf(count), source: 'local', estimated: false };
   }
   const count = period === 'day' ? usage.getDay(adapter.meta.id, policy?.timeZone) : usage.get(adapter.meta.id);
-  const totalCalls = count.search + count.fetch + (count.serp ?? 0);
+  const totalCalls = totalCallsOf(count);
   const localUsed = unit === 'credits' ? count.consumed ?? totalCalls : totalCalls;
   const limit = period === 'day'
     ? cfg.settings.dailyLimits?.[adapter.meta.id] ?? policy?.limit ?? 0
@@ -54,4 +54,8 @@ export function quotaStatus(adapter: EngineAdapter, ctx: EngineContext, cfg: Pol
 
 export function remainingPct(quota: QuotaStatus): number | null {
   return quota.limit && quota.used !== null ? Math.max(0, Math.min(1, (quota.limit - quota.used) / quota.limit)) : null;
+}
+
+export function totalCallsOf(u: EngineUsage): number {
+  return u.search + u.fetch + (u.serp ?? 0) + (u.maps ?? 0) + (u.ai ?? 0) + (u.email ?? 0);
 }

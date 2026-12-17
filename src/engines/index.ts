@@ -13,6 +13,7 @@ import { GOOGLE_CSE } from "./googlecse.js";
 import { DUCKDUCKGO } from "./duckduckgo.js";
 import { EPOCHAL } from "./epochal.js";
 import { OCTEN } from "./octen.js";
+import { SEARLO } from "./searlo.js";
 
 export const ADAPTERS: EngineAdapter[] = [
   KEENABLE,
@@ -29,6 +30,7 @@ export const ADAPTERS: EngineAdapter[] = [
   DUCKDUCKGO,
   EPOCHAL,
   OCTEN,
+  SEARLO,
 ];
 
 export const KNOWN_IDS = ADAPTERS.map((a) => a.meta.id);
@@ -48,6 +50,7 @@ export const SEARCH_ORDER = [
   "duckduckgo",
   "epochal",
   "octen",
+  "searlo",
 ];
 
 export const FETCH_ORDER = [
@@ -67,7 +70,13 @@ export const SERP_ORDER = [
   "serpapi",
   "jina",
   "google-cse",
+  "searlo",
 ];
+
+/** Maps / AI answer / email verification route orders (Searlo first; Serper maps costs 3 credits). */
+export const MAPS_ORDER = ["searlo", "serper"];
+export const AI_ORDER = ["searlo"];
+export const EMAIL_ORDER = ["searlo"];
 
 export const DEFAULT_ENABLED: Record<string, boolean> = {
   epochal: false,
@@ -84,6 +93,7 @@ export const DEFAULT_ENABLED: Record<string, boolean> = {
   you: false,
   "google-cse": false,
   duckduckgo: false,
+  searlo: true,
 };
 
 export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
@@ -101,6 +111,7 @@ export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
   you: false,
   "google-cse": false,
   duckduckgo: false,
+  searlo: false,
 };
 
 export const DEFAULT_FETCH_ENABLED: Record<string, boolean> = {
@@ -120,4 +131,9 @@ export const DEFAULT_SERP_ENABLED: Record<string, boolean> = {
   serpapi: false,
   jina: true,
   "google-cse": false,
+  searlo: false,
 };
+
+export const DEFAULT_MAPS_ENABLED: Record<string, boolean> = { searlo: true, serper: true };
+export const DEFAULT_AI_ENABLED: Record<string, boolean> = { searlo: true };
+export const DEFAULT_EMAIL_ENABLED: Record<string, boolean> = { searlo: true };
