@@ -24,8 +24,10 @@ const state = {
     openRows: new Set(),
   },
   chat: {
-    mode: "search",      // "search" | "fetch" | "serp"
+    mode: "search",      // "search" | "fetch" | "serp" | "maps" | "ai" | "email"
     provider: "auto",
+    platform: "chatgpt", // AI 答案平台
+    location: "",        // Maps 地点（文字或 @lat,lng,zoomz）
     gl: "us",
     hl: "en",
     num: 10,
@@ -41,9 +43,9 @@ const state = {
 const PAGE_META = {
   "/": { title: "概览", desc: "Search / Fetch / SERP 三链路状态、密钥余额与本月统计" },
   "/monitor": { title: "监控", desc: "请求量、成功率、耗时与各引擎健康度，30 秒自动刷新" },
-  "/routing": { title: "路由编排", desc: "Search、Fetch、SERP 三个独立面板分别管理优先级与启停" },
+  "/routing": { title: "路由编排", desc: "Search、Fetch、SERP、Maps、AI 答案、邮箱验证六个独立面板分别管理优先级与启停" },
   "/keys": { title: "密钥池", desc: "查看各平台已挂载 Key、实时余额、冷却状态与独立出口代理" },
-  "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP" },
+  "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP / Maps / AI / Email" },
   "/history": { title: "请求历史", desc: "查看最近 200 条调用记录、耗时与降级详情" },
   "/research": { title: "选型调研", desc: "2026-12-14 实测汇总与免费联网搜索 API 对比库" },
   "/guide": { title: "接入与设置", desc: "Skill 一键安装 · MCP 接入（Claude Code / Codex / OpenCode）· REST API" },
@@ -259,6 +261,38 @@ function getSerpRows() {
     .sort((a, b) => idxOf(a.id) - idxOf(b.id));
 }
 
+/* ---------- 新链路：Maps / AI 答案 / 邮箱验证 ---------- */
+
+const EXTRA_KINDS = ["maps", "ai", "email"];
+const KIND_NAME = { search: "Search", fetch: "Fetch", serp: "SERP", maps: "Maps", ai: "AI 答案", email: "邮箱验证" };
+const KIND_PILL = { search: "pill-search", fetch: "pill-fetch", serp: "pill-serp", maps: "pill-maps", ai: "pill-ai", email: "pill-email" };
+
+function kindPill(kind) {
+  return `<span class="pill ${KIND_PILL[kind] || "pill-muted"}">${esc(KIND_NAME[kind] || kind)}</span>`;
+}
+
+function getExtraRows(kind) {
+  const order = state.config[`${kind}Order`] || [];
+  const idxOf = (id) => {
+    const i = order.indexOf(id);
+    return i >= 0 ? i : 999;
+  };
+  return state.status
+    .filter((e) => (e.supportedCapabilities || e.capabilities || []).includes(kind))
+    .sort((a, b) => idxOf(a.id) - idxOf(b.id));
+}
+
+function rowsFor(kind) {
+  if (kind === "search") return getSearchRows();
+  if (kind === "fetch") return getFetchRows();
+  if (kind === "serp") return getSerpRows();
+  return getExtraRows(kind);
+}
+
+function capFlag(e, kind, what) {
+  return Boolean(e[`${kind}${what}`]);
+}
+
 function chainBarHtml() {
   const sChain = getSearchRows().filter((e) => e.searchEligible);
   const fChain = getFetchRows().filter((e) => e.fetchEligible);
@@ -285,6 +319,7 @@ function chainBarHtml() {
         <div class="chain-line"><span class="pill pill-search">Search</span>${renderNodes(sChain, "search")}</div>
         <div class="chain-line"><span class="pill pill-fetch">Fetch</span>${renderNodes(fChain, "fetch")}</div>
         <div class="chain-line"><span class="pill pill-serp">SERP</span>${renderNodes(rChain, "serp")}</div>
+        ${EXTRA_KINDS.map((k) => `<div class="chain-line">${kindPill(k)}${renderNodes(getExtraRows(k).filter((e) => capFlag(e, k, "Eligible")), k)}</div>`).join("")}
       </div>
     </div>
   `;
@@ -318,7 +353,7 @@ function renderOverview() {
     .map((e) => {
       const bal = summarizeEngineBalance(e) || (e.keyCount === 0 && e.keyless === "ip" ? "免 Key 模式" : "未查询");
       const cooledCount = (e.keys || []).filter((k) => k.cooledUntil > Date.now()).length;
-      const calls = (e.used?.search || 0) + (e.used?.fetch || 0) + (e.used?.serp || 0);
+      const calls = (e.used?.search || 0) + (e.used?.fetch || 0) + (e.used?.serp || 0) + (e.used?.maps || 0) + (e.used?.ai || 0) + (e.used?.email || 0);
       return `
         <div class="route-row" style="justify-content:space-between">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
@@ -329,6 +364,7 @@ function renderOverview() {
                 ${e.searchEligible ? '<span class="pill pill-search">Search</span>' : ""}
                 ${e.fetchEligible ? '<span class="pill pill-fetch">Fetch</span>' : ""}
                 ${e.serpEligible ? '<span class="pill pill-serp">SERP</span>' : ""}
+                ${EXTRA_KINDS.filter((k) => capFlag(e, k, "Eligible")).map((k) => kindPill(k)).join("")}
                 ${cooledCount > 0 ? `<span class="pill pill-warn">${cooledCount} 把冷却中</span>` : ""}
               </div>
               <div class="route-sub">
@@ -349,7 +385,7 @@ function renderOverview() {
 
   const recentRows = state.history.slice(0, 10).map((h) => `
     <tr>
-      <td><span class="pill ${h.kind === "search" ? "pill-search" : h.kind === "fetch" ? "pill-fetch" : "pill-serp"}">${h.kind === "search" ? "Search" : h.kind === "fetch" ? "Fetch" : "SERP"}</span></td>
+      <td>${kindPill(h.kind)}</td>
       <td style="max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(h.input)}">${esc(h.input)}</td>
       <td>${h.ok ? `<span class="pill pill-ok">${esc(h.engine)}</span>` : '<span class="pill pill-err">失败</span>'}</td>
       <td class="mono">${fmtMs(h.ms)}</td>
@@ -415,9 +451,9 @@ function renderOverview() {
 /* ---------- 页面 2：路由编排（Search / Fetch / SERP 独立三面板） ---------- */
 
 function renderRouteRow(e, kind, idx, total) {
-  const enabled = kind === "search" ? e.searchEnabled : kind === "fetch" ? e.fetchEnabled : e.serpEnabled;
-  const available = kind === "search" ? e.searchAvailable : kind === "fetch" ? e.fetchAvailable : e.serpAvailable;
-  const eligible = kind === "search" ? e.searchEligible : kind === "fetch" ? e.fetchEligible : e.serpEligible;
+  const enabled = capFlag(e, kind, "Enabled");
+  const available = capFlag(e, kind, "Available");
+  const eligible = capFlag(e, kind, "Eligible");
   const testKey = `${kind}:${e.id}`;
   const tOut = state.testOutputs[testKey];
   const bal = summarizeEngineBalance(e);
@@ -449,6 +485,7 @@ function renderRouteRow(e, kind, idx, total) {
             <span>${esc(e.label)}</span>
             ${statusTag}
             ${tavilyDepthSelect}
+            ${kind === "ai" && (e.aiPlatforms || []).length ? `<span class="muted" style="font-size:11.5px">${esc(e.aiPlatforms.join(" / "))}</span>` : ""}
           </div>
           <div class="route-sub">
             <span>${e.keyCount > 0 ? `${e.enabledKeyCount} Key` : e.keyless === "ip" ? "免 Key" : "无 Key"}</span>
@@ -495,6 +532,12 @@ function renderRouting() {
           <input id="rt-to-fetch" type="number" min="5" max="300" value="${s.fetchTimeoutSec ?? 45}" style="width:68px">
           <label style="font-size:13px;color:var(--text-2)">SERP 超时(秒)：</label>
           <input id="rt-to-serp" type="number" min="5" max="300" value="${s.serpTimeoutSec ?? 90}" style="width:68px">
+          <label style="font-size:13px;color:var(--text-2)">Maps 超时(秒)：</label>
+          <input id="rt-to-maps" type="number" min="5" max="300" value="${s.mapsTimeoutSec ?? 30}" style="width:68px">
+          <label style="font-size:13px;color:var(--text-2)">AI 超时(秒)：</label>
+          <input id="rt-to-ai" type="number" min="5" max="300" value="${s.aiTimeoutSec ?? 120}" style="width:68px" title="AI 答案通常 15-60 秒，建议 ≥ 120">
+          <label style="font-size:13px;color:var(--text-2)">Email 超时(秒)：</label>
+          <input id="rt-to-email" type="number" min="5" max="300" value="${s.emailTimeoutSec ?? 60}" style="width:68px">
         </div>
         <button class="btn btn-primary btn-sm" data-act="save-routing-settings">保存策略</button>
       </div>
@@ -537,7 +580,46 @@ function renderRouting() {
         </div>
       </div>
     </div>
+
+    <div class="three-col" style="margin-top:16px">
+      ${renderExtraPanel("maps", "Google Maps 本地商家", "地点名称、地址、坐标、评分、电话、网站；ll 视口或地点文字")}
+      ${renderExtraPanel("ai", "AI 答案面板", "ChatGPT / Copilot / Gemini 的真实回答与引用来源（约 15-60 秒）")}
+      ${renderExtraPanel("email", "邮箱验证面板", "有效 / 无效 / catch-all / unknown，含一次性邮箱与角色账号识别")}
+    </div>
   `;
+}
+
+function renderAiPlatformChips() {
+  const list = state.config.aiPlatforms || [];
+  if (!list.length) return "";
+  return `
+    <div class="ai-platforms" style="display:flex;flex-wrap:wrap;gap:8px;margin:2px 0 10px">
+      ${list
+        .map(
+          (p) => `<label class="pill ${p.enabled ? "pill-ok" : "pill-muted"}" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer" title="${esc(p.engines.join(" → ") || "无引擎")}">
+            <input type="checkbox" data-act="ai-platform-toggle" data-platform="${esc(p.id)}" ${p.enabled ? "checked" : ""} style="margin:0">
+            ${esc(p.id)}
+          </label>`,
+        )
+        .join("")}
+    </div>`;
+}
+
+function renderExtraPanel(kind, title, sub) {
+  const rows = getExtraRows(kind);
+  return `
+      <div class="card">
+        <div class="card-head">
+          <div>
+            <h2 class="card-title">${kindPill(kind)} ${esc(title)}</h2>
+            <div class="card-sub">${esc(sub)}</div>
+          </div>
+        </div>
+        ${kind === "ai" ? renderAiPlatformChips() : ""}
+        <div class="route-list">
+          ${rows.length ? rows.map((e, i) => renderRouteRow(e, kind, i, rows.length)).join("") : '<p class="muted">暂无支持此能力的引擎</p>'}
+        </div>
+      </div>`;
 }
 
 /* ---------- 页面 3：密钥池（sub2api / CPA 风格账号表） ---------- */
@@ -646,8 +728,8 @@ function renderKeys() {
 
 function renderChat() {
   const c = state.chat;
-  const engines = c.mode === "search" ? getSearchRows() : c.mode === "fetch" ? getFetchRows() : getSerpRows();
-  const isAvail = (e) => (c.mode === "search" ? e.searchAvailable : c.mode === "fetch" ? e.fetchAvailable : e.serpAvailable);
+  const engines = rowsFor(c.mode);
+  const isAvail = (e) => capFlag(e, c.mode, "Available");
   const engineOpts = `<option value="auto"${c.provider === "auto" ? " selected" : ""}>✨ 自动链路（按优先级兜底）</option>` +
     engines.map((e) => `<option value="${esc(e.id)}"${c.provider === e.id ? " selected" : ""}>指定：${esc(e.label)}${isAvail(e) ? "" : " (未配Key)"}</option>`).join("");
 
@@ -661,13 +743,30 @@ function renderChat() {
        <select id="chat-num" title="目标条数（>10 自动翻页拼接）">
          ${[10, 20, 30, 50, 100].map((n) => `<option value="${n}"${(c.num || 10) === n ? " selected" : ""}>${n} 条${n === 10 ? " (默认)" : " (自动翻页)"}</option>`).join("")}
        </select>`
-    : "";
+    : c.mode === "maps"
+      ? `<input id="chat-location" type="text" placeholder="地点：San Jose, CA 或 @37.33,-121.88,13z" value="${esc(c.location || "")}" style="width:250px">`
+      : c.mode === "ai"
+        ? `<select id="chat-platform" title="AI 平台">
+             ${(state.config.aiPlatforms || []).map((p) => `<option value="${esc(p.id)}"${c.platform === p.id ? " selected" : ""}${p.enabled ? "" : " disabled"}>${esc(p.id)}${p.enabled ? "" : " (已关闭)"}</option>`).join("")}
+           </select>`
+        : "";
 
   const msgsHtml = c.messages.length
     ? c.messages
         .map((m) => {
           if (m.role === "user") {
-            const modeLabel = m.mode === "search" ? "🔍 Search" : m.mode === "fetch" ? "📄 Fetch" : `📈 SERP (${m.gl || "us"}/${m.hl || "en"} · ${m.num || 10}条)`;
+            const modeLabel =
+              m.mode === "search"
+                ? "🔍 Search"
+                : m.mode === "fetch"
+                  ? "📄 Fetch"
+                  : m.mode === "maps"
+                    ? `📍 Maps${m.location ? ` (${m.location})` : ""}`
+                    : m.mode === "ai"
+                      ? `🤖 AI (${m.platform || "chatgpt"})`
+                      : m.mode === "email"
+                        ? "✉️ Email"
+                        : `📈 SERP (${m.gl || "us"}/${m.hl || "en"} · ${m.num || 10}条)`;
             return `
               <div class="msg-user">
                 <div class="msg-user-meta">
@@ -688,6 +787,42 @@ function renderChat() {
           let body = "";
           if (!m.ok) {
             body = `<div style="color:var(--red);font-weight:500">请求失败：${esc(m.error)}</div>`;
+          } else if (m.mode === "maps") {
+            body = `<div class="search-results">${(m.places || [])
+              .map(
+                (p) => `
+                  <div class="sr-item">
+                    <div class="sr-top"><div style="min-width:0;flex:1">
+                      <span class="sr-title"><span class="pill pill-maps" style="margin-right:6px">#${p.position}</span>${esc(p.title)}${p.category ? ` <span class="muted">· ${esc(p.category)}</span>` : ""}</span>
+                      <span class="sr-url">${esc(p.address || "")}</span>
+                    </div></div>
+                    <div class="sr-snippet">${[
+                      p.rating !== undefined ? `★ ${p.rating}${p.reviews !== undefined ? ` (${Number(p.reviews).toLocaleString()})` : ""}` : "",
+                      p.phone ? esc(p.phone) : "",
+                      p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noreferrer">${esc(p.website)}</a>` : "",
+                      p.openState ? esc(p.openState) : typeof p.openNow === "boolean" ? (p.openNow ? "营业中" : "已打烊") : "",
+                      p.lat !== undefined ? `${p.lat.toFixed(5)},${p.lng.toFixed(5)}` : "",
+                    ].filter(Boolean).join(" · ")}</div>
+                  </div>`,
+              )
+              .join("") || '<p class="muted">没有找到地点</p>'}</div>`;
+          } else if (m.mode === "ai") {
+            body = `
+              <pre class="fetch-md expanded" style="white-space:pre-wrap">${esc(m.answerMarkdown || "")}</pre>
+              ${(m.citations || []).length ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:4px">${m.citations.map((ct, i) => `<div><strong>[${i + 1}]</strong> <a href="${esc(ct.url)}" target="_blank" rel="noreferrer">${esc(ct.title || ct.url)}</a> <span class="muted">${esc(ct.domain || "")}</span></div>`).join("")}</div>` : '<p class="muted">未引用来源</p>'}`;
+          } else if (m.mode === "email") {
+            const r = m.emailResult || {};
+            const cls = r.status === "valid" ? "pill-ok" : r.status === "invalid" ? "pill-err" : "pill-warn";
+            body = `<div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+                <span class="pill ${cls}">${esc(r.status || "")}</span>
+                ${r.score != null ? `<span class="pill pill-muted">score ${esc(r.score)}</span>` : ""}
+                ${r.provider ? `<span class="pill pill-muted">${esc(r.provider)}</span>` : ""}
+                ${r.disposable ? '<span class="pill pill-warn">一次性邮箱</span>' : ""}
+                ${r.roleAccount ? '<span class="pill pill-muted">角色账号</span>' : ""}
+                ${r.catchAll ? '<span class="pill pill-warn">catch-all</span>' : ""}
+                ${r.mxFound === false ? '<span class="pill pill-err">无 MX</span>' : ""}
+              </div>
+              ${r.reason ? `<div class="sr-snippet" style="margin-top:6px">${esc(r.reason)}${r.didYouMean ? ` · 你是不是想输入 ${esc(r.didYouMean)}？` : ""}</div>` : ""}`;
           } else if (m.mode === "search" || m.mode === "serp") {
             const items = m.mode === "serp" ? m.organic || [] : m.items || [];
             body = `<div class="search-results">${items
@@ -724,7 +859,11 @@ function renderChat() {
               ? `<span class="pill pill-muted">${(m.items || []).length} 条结果</span>`
               : m.ok && m.mode === "serp"
                 ? `<span class="pill pill-muted">${(m.organic || []).length} 条排名${m.pagesFetched > 1 ? ` · 翻 ${m.pagesFetched} 页` : ""}${m.totalResults ? ` · 总收录约 ${Number(m.totalResults).toLocaleString()}` : ""}</span>`
-                : "";
+                : m.ok && m.mode === "maps"
+                  ? `<span class="pill pill-muted">${(m.places || []).length} 个地点</span>`
+                  : m.ok && m.mode === "ai"
+                    ? `<span class="pill pill-muted">${esc(m.platform)}${m.model ? ` · ${esc(m.model)}` : ""} · ${(m.citations || []).length} 个来源</span>`
+                    : "";
           return `
             <div class="msg-bot">
               <div class="msg-bot-head">
@@ -749,6 +888,8 @@ function renderChat() {
           <button class="quick-chip" data-act="chat-quick" data-mode="search" data-val="Python 3.13 release notes">🔍 Search：Python 3.13</button>
           <button class="quick-chip" data-act="chat-quick" data-mode="serp" data-val="best cloudflare workers alternatives">📈 SERP：Google 排名测试</button>
           <button class="quick-chip" data-act="chat-quick" data-mode="fetch" data-val="https://example.com">📄 Fetch：https://example.com</button>
+          <button class="quick-chip" data-act="chat-quick" data-mode="maps" data-val="coffee shops in San Jose, CA">📍 Maps：San Jose 咖啡店</button>
+          <button class="quick-chip" data-act="chat-quick" data-mode="email" data-val="support@github.com">✉️ Email：邮箱验证</button>
         </div>
       </div>
     `;
@@ -758,7 +899,13 @@ function renderChat() {
       ? "输入 AI 搜索问题，例如：Debian 13 release notes..."
       : c.mode === "serp"
         ? "输入 SEO 关键词或 site:domain.com 查 Google 原始排名..."
-        : "输入要抓取全文的网址，例如：https://docs.keenable.ai/api-reference/fetch-post";
+        : c.mode === "maps"
+          ? "输入要找的地点/商家，例如：coffee shops 或 dentist in Austin, TX"
+          : c.mode === "ai"
+            ? "输入要问 AI 助手的问题（每次约 15-60 秒，消耗 credits）..."
+            : c.mode === "email"
+              ? "输入邮箱，多个用逗号或空格分隔（最多 25 个）"
+              : "输入要抓取全文的网址，例如：https://docs.keenable.ai/api-reference/fetch-post";
 
   return `
     <div class="chat-wrap">
@@ -768,6 +915,9 @@ function renderChat() {
             <button class="seg-btn ${c.mode === "search" ? "active" : ""}" data-act="chat-mode" data-mode="search">🔍 Search</button>
             <button class="seg-btn ${c.mode === "fetch" ? "active" : ""}" data-act="chat-mode" data-mode="fetch">📄 Fetch</button>
             <button class="seg-btn ${c.mode === "serp" ? "active" : ""}" data-act="chat-mode" data-mode="serp">📈 SERP</button>
+            <button class="seg-btn ${c.mode === "maps" ? "active" : ""}" data-act="chat-mode" data-mode="maps">📍 Maps</button>
+            <button class="seg-btn ${c.mode === "ai" ? "active" : ""}" data-act="chat-mode" data-mode="ai">🤖 AI</button>
+            <button class="seg-btn ${c.mode === "email" ? "active" : ""}" data-act="chat-mode" data-mode="email">✉️ Email</button>
           </div>
           <select id="chat-provider">${engineOpts}</select>
           ${serpControls}
@@ -814,7 +964,13 @@ function renderHistory() {
           ? `<pre class="fetch-md" style="max-height:240px;margin-top:8px">${esc(h.result.markdown.slice(0, 3000))}</pre>`
           : (h.result?.items || h.result?.organic)?.length
             ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">${(h.result.items || h.result.organic).map((it, i) => `<div>${h.kind === "serp" ? `<strong>#${it.position ?? i + 1}</strong> ` : ""}<a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.title)}</a> <span class="muted">(${esc(it.url)})</span></div>`).join("")}</div>`
-            : "";
+            : h.result?.places?.length
+              ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">${h.result.places.map((p) => `<div><strong>#${p.position}</strong> ${esc(p.title)} <span class="muted">${esc(p.address || "")}${p.rating !== undefined ? ` · ★${esc(p.rating)}` : ""}</span></div>`).join("")}</div>`
+              : h.result?.answer
+                ? `<pre class="fetch-md" style="max-height:240px;margin-top:8px;white-space:pre-wrap">${esc(h.result.answer)}</pre>${(h.result.citations || []).map((ct, i) => `<div>[${i + 1}] <a href="${esc(ct.url)}" target="_blank" rel="noreferrer">${esc(ct.title || ct.url)}</a></div>`).join("")}`
+                : h.result?.email
+                  ? `<div style="margin-top:8px">${esc(h.result.email.email)}: <strong>${esc(h.result.email.status)}</strong>${h.result.email.score != null ? ` · score ${esc(h.result.email.score)}` : ""}${h.result.email.reason ? ` · ${esc(h.result.email.reason)}` : ""}</div>`
+                  : "";
         detail = `
           <div class="hist-body">
             <div><strong>执行链路：</strong> ${attemptsHtml || '<span class="muted">无</span>'}</div>
@@ -826,7 +982,7 @@ function renderHistory() {
       return `
         <div class="hist-item">
           <div class="hist-head" data-act="hist-toggle" data-ts="${esc(h.ts)}">
-            <span class="pill ${h.kind === "search" ? "pill-search" : h.kind === "fetch" ? "pill-fetch" : "pill-serp"}">${h.kind === "search" ? "Search" : h.kind === "fetch" ? "Fetch" : "SERP"}</span>
+            ${kindPill(h.kind)}
             <span class="hist-input" title="${esc(h.input)}">${esc(h.input)}</span>
             ${h.ok ? `<span class="pill pill-ok">${esc(h.engine)}</span>` : '<span class="pill pill-err">失败</span>'}
             <span class="mono muted">${fmtMs(h.ms)}</span>
@@ -846,6 +1002,9 @@ function renderHistory() {
           <button class="seg-btn ${f.kind === "search" ? "active" : ""}" data-act="hist-kind" data-kind="search">Search</button>
           <button class="seg-btn ${f.kind === "fetch" ? "active" : ""}" data-act="hist-kind" data-kind="fetch">Fetch</button>
           <button class="seg-btn ${f.kind === "serp" ? "active" : ""}" data-act="hist-kind" data-kind="serp">SERP</button>
+          <button class="seg-btn ${f.kind === "maps" ? "active" : ""}" data-act="hist-kind" data-kind="maps">Maps</button>
+          <button class="seg-btn ${f.kind === "ai" ? "active" : ""}" data-act="hist-kind" data-kind="ai">AI</button>
+          <button class="seg-btn ${f.kind === "email" ? "active" : ""}" data-act="hist-kind" data-kind="email">Email</button>
         </div>
         <select id="hist-engine">${engineOpts}</select>
         <input id="hist-q" type="text" placeholder="搜索关键词或 URL..." value="${esc(f.q)}" style="flex:1;min-width:180px">
@@ -1117,7 +1276,7 @@ function renderResearch() {
 /* ---------- 监控（简化版：KPI + 趋势 + 引擎健康 + 最近错误） ---------- */
 
 const MON_RANGES = [["24h", "24 小时"], ["7d", "7 天"], ["30d", "30 天"]];
-const KIND_LABEL = { search: "Search 搜索", fetch: "Fetch 抓取", serp: "SERP 排名" };
+const KIND_LABEL = { search: "Search 搜索", fetch: "Fetch 抓取", serp: "SERP 排名", maps: "Maps 地图", ai: "AI 答案", email: "邮箱验证" };
 
 async function loadMonitor(silent = true) {
   const m = state.monitor;
@@ -1199,7 +1358,7 @@ function renderMonitor() {
   const kpi = (label, val, meta, cls = "") => `<div class="card"><div class="kpi-label">${label}</div><div class="kpi-val ${cls}">${val}</div><div class="kpi-meta">${meta}</div></div>`;
   const rateCls = !s.n ? "" : s.successRate >= 95 ? "mon-good" : s.successRate >= 80 ? "mon-warn" : "mon-bad";
 
-  const kinds = ["search", "fetch", "serp"].map((k) => {
+  const kinds = ["search", "fetch", "serp", "maps", "ai", "email"].map((k) => {
     const c = d.kinds[k] || { n: 0, ok: 0, err: 0, avgMs: 0, successRate: 0 };
     const h = monHealth(c);
     return `<div class="mon-kind"><div class="mon-kind-top"><span class="pill pill-${k}">${KIND_LABEL[k]}</span><span class="pill ${h.pill}">${h.label}</span></div>
@@ -1283,6 +1442,18 @@ codex mcp add search2api --url ${origin}/mcp --bearer-token-env-var SEARCH2API_T
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${T}" \\
   -d '{"query":"cloudflare workers pricing","gl":"us","hl":"en","num":10}'`,
+    curlMaps: `curl -s ${origin}/api/v1/maps \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"query":"coffee","ll":"@37.3382,-121.8863,13z","num":10}'`,
+    curlAi: `curl -s --max-time 130 ${origin}/api/v1/ai \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"query":"best crm for startups","platform":"chatgpt"}'`,
+    curlEmail: `curl -s ${origin}/api/v1/email/verify \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"email":"someone@example.com"}'`,
   };
 }
 
@@ -1329,7 +1500,10 @@ function renderGuide() {
     <p class="guide-lead">任何语言、脚本、业务项目都可以直接打 REST 接口，provider 不填即自动链路。</p>
     <strong>搜索 POST /api/v1/search</strong>${codeBox("curlSearch", c.curlSearch)}
     <strong>抓取原文 POST /api/v1/fetch</strong>${codeBox("curlFetch", c.curlFetch)}
-    <strong>Google SERP POST /api/v1/serp</strong>${codeBox("curlSerp", c.curlSerp)}`;
+    <strong>Google SERP POST /api/v1/serp</strong>${codeBox("curlSerp", c.curlSerp)}
+    <strong>Google Maps POST /api/v1/maps</strong>${codeBox("curlMaps", c.curlMaps)}
+    <strong>AI 答案 POST /api/v1/ai（platform: chatgpt / copilot / gemini，约 15-60 秒）</strong>${codeBox("curlAi", c.curlAi)}
+    <strong>邮箱验证 POST /api/v1/email/verify（批量用 {"emails":[...]}，最多 25 个）</strong>${codeBox("curlEmail", c.curlEmail)}`;
 
   return `
     <div class="stack">
@@ -1470,17 +1644,26 @@ async function runChatRequest(mode, provider, input) {
   const gl = state.chat.gl || "us";
   const hl = state.chat.hl || "en";
   const num = state.chat.num || 10;
-  state.chat.messages.push({ id: "u_" + Date.now(), role: "user", mode, provider, gl, hl, num, input: text, ts: now });
+  const platform = state.chat.platform || "chatgpt";
+  const location = (state.chat.location || "").trim();
+  state.chat.messages.push({ id: "u_" + Date.now(), role: "user", mode, provider, gl, hl, num, platform, location, input: text, ts: now });
   state.chat.loading = true;
   render();
   try {
-    const ep = mode === "search" ? "/api/v1/search" : mode === "fetch" ? "/api/v1/fetch" : "/api/v1/serp";
+    const ep = { search: "/api/v1/search", fetch: "/api/v1/fetch", serp: "/api/v1/serp", maps: "/api/v1/maps", ai: "/api/v1/ai", email: "/api/v1/email/verify" }[mode];
+    const emails = mode === "email" ? text.split(/[\s,;]+/).filter(Boolean) : [];
     const payload =
       mode === "search"
         ? { query: text, provider }
         : mode === "fetch"
           ? { url: text, provider }
-          : { query: text, gl, hl, num, provider };
+          : mode === "maps"
+            ? { query: text, provider, ...(location.startsWith("@") ? { ll: location } : location ? { location } : {}) }
+            : mode === "ai"
+              ? { query: text, platform, provider }
+              : mode === "email"
+                ? emails.length > 1 ? { emails, provider } : { email: emails[0] || text, provider }
+                : { query: text, gl, hl, num, provider };
     const res = await fetch(ep, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1507,7 +1690,33 @@ async function runChatRequest(mode, provider, input) {
       attempts: data.attempts || [],
       error: data.error || "",
       expanded: false,
+      places: data.places || [],
+      platform: data.platform || platform,
+      model: data.model || "",
+      answerMarkdown: data.answerMarkdown || data.answer || "",
+      citations: data.citations || [],
+      emailResult: mode === "email" && !data.results ? data : null,
     });
+    if (mode === "email" && Array.isArray(data.results)) {
+      // 批量：每个邮箱一条结果，便于逐个查看
+      state.chat.messages.pop();
+      for (const r of data.results) {
+        state.chat.messages.push({
+          id: "b_" + Date.now() + Math.random(),
+          role: "bot",
+          mode,
+          provider,
+          input: r.email,
+          ts: new Date().toISOString(),
+          ok: Boolean(r.ok),
+          engine: r.engine || null,
+          ms: data.ms || 0,
+          attempts: r.attempts || [],
+          error: r.error || "",
+          emailResult: r.ok ? r : null,
+        });
+      }
+    }
   } catch (err) {
     state.chat.messages.push({
       id: "b_" + Date.now(),
@@ -1553,13 +1762,13 @@ document.addEventListener("click", async (ev) => {
     const kind = actEl.dataset.kind;
     const id = actEl.dataset.id;
     const dir = Number(actEl.dataset.dir);
-    const list = (kind === "search" ? getSearchRows() : kind === "fetch" ? getFetchRows() : getSerpRows()).map((e) => e.id);
+    const list = rowsFor(kind).map((e) => e.id);
     const i = list.indexOf(id);
     const j = i + dir;
     if (i < 0 || j < 0 || j >= list.length) return;
     [list[i], list[j]] = [list[j], list[i]];
-    const body = kind === "search" ? { searchOrder: list } : kind === "fetch" ? { fetchOrder: list } : { serpOrder: list };
-    const label = kind === "search" ? "Search" : kind === "fetch" ? "Fetch" : "SERP";
+    const body = { [`${kind}Order`]: list };
+    const label = KIND_NAME[kind] || kind;
     try {
       await api("/api/routing", { method: "PUT", body });
       await refreshAll(true);
@@ -1573,6 +1782,7 @@ document.addEventListener("click", async (ev) => {
   if (act === "route-test") {
     const kind = actEl.dataset.kind;
     const id = actEl.dataset.id;
+    if ((kind === "ai" || kind === "email") && !confirm(kind === "ai" ? "AI 答案实测会消耗 credits（Searlo Gemini 4 / ChatGPT 8），约 15-60 秒，继续？" : "邮箱验证实测会消耗 credits（Searlo 5，unknown 免费），继续？")) return;
     const k = `${kind}:${id}`;
     state.testOutputs[k] = { loading: true };
     render();
@@ -1582,7 +1792,18 @@ document.addEventListener("click", async (ev) => {
         loading: false,
         ok: r.ok,
         ms: r.ms,
-        summary: kind === "fetch" ? `抓取 ${r.chars} 字符` : kind === "serp" ? `返回 ${r.count} 条排名` : `返回 ${r.count} 条结果`,
+        summary:
+          kind === "fetch"
+            ? `抓取 ${r.chars} 字符`
+            : kind === "serp"
+              ? `返回 ${r.count} 条排名`
+              : kind === "maps"
+                ? `返回 ${r.count} 个地点`
+                : kind === "ai"
+                  ? `回答 ${r.chars} 字符 · ${r.count} 个来源`
+                  : kind === "email"
+                    ? "验证完成"
+                    : `返回 ${r.count} 条结果`,
         preview: r.preview,
         error: r.error,
       };
@@ -1600,10 +1821,13 @@ document.addEventListener("click", async (ev) => {
     const searchTimeoutSec = Number($("#rt-to-search").value);
     const fetchTimeoutSec = Number($("#rt-to-fetch").value);
     const serpTimeoutSec = Number($("#rt-to-serp").value);
+    const mapsTimeoutSec = Number($("#rt-to-maps").value);
+    const aiTimeoutSec = Number($("#rt-to-ai").value);
+    const emailTimeoutSec = Number($("#rt-to-email").value);
     try {
       await api("/api/settings", {
         method: "PUT",
-        body: { routingMode, defaultNumResults, searchTimeoutSec, fetchTimeoutSec, serpTimeoutSec },
+        body: { routingMode, defaultNumResults, searchTimeoutSec, fetchTimeoutSec, serpTimeoutSec, mapsTimeoutSec, aiTimeoutSec, emailTimeoutSec },
       });
       await refreshAll(true);
       toast("ok", "调度策略与超时已保存");
@@ -1815,12 +2039,33 @@ document.addEventListener("change", async (ev) => {
     try {
       await api("/api/routing", { method: "PUT", body: { toggle: { id, kind, enabled } } });
       await refreshAll(true);
-      const label = kind === "search" ? "Search" : kind === "fetch" ? "Fetch" : "SERP";
+      const label = KIND_NAME[kind] || kind;
       toast("ok", `${id} 的 ${label} 已${enabled ? "开启" : "关闭"}`);
     } catch (err) {
       el.checked = !enabled;
       toast("error", err.message);
     }
+    return;
+  }
+  if (el.dataset.act === "ai-platform-toggle") {
+    const platform = el.dataset.platform;
+    const enabled = el.checked;
+    try {
+      await api("/api/routing", { method: "PUT", body: { aiPlatform: { platform, enabled } } });
+      await refreshAll(true);
+      toast("ok", `AI 平台 ${platform} 已${enabled ? "开启" : "关闭"}`);
+    } catch (err) {
+      el.checked = !enabled;
+      toast("error", err.message);
+    }
+    return;
+  }
+  if (el.id === "chat-platform") {
+    state.chat.platform = el.value;
+    return;
+  }
+  if (el.id === "chat-location") {
+    state.chat.location = el.value;
     return;
   }
   if (el.dataset.act === "tavily-depth") {
@@ -1852,6 +2097,10 @@ document.addEventListener("change", async (ev) => {
 });
 
 document.addEventListener("input", (ev) => {
+  if (ev.target.id === "chat-location") {
+    state.chat.location = ev.target.value;
+    return;
+  }
   if (ev.target.id === "hist-q") {
     state.histFilter.q = ev.target.value;
     render();
