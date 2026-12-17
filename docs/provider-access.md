@@ -40,3 +40,18 @@ This proves anonymous search access at verification time, not unlimited usage or
 In **Engines → Rotation settings**, choose **Custom count** (1–20) or **Provider default**. Existing and fresh configurations retain 8 until changed. An explicit `numResults` tool argument overrides this setting. Provider default omits the count from upstream requests; result counts may differ after rotation or failover. DuckDuckGo returns all results parsed from its HTML page; Parallel's hosted MCP returns its own result set (explicit counts are applied locally). You.com applies an explicit count per section, so search2api trims the merged, de-duplicated web+news list to the requested number. Google CSE still caps explicit requests at 10.
 
 Firecrawl documents a default of 10 results, so our cost estimate for an omitted count is 2 credits, not an assumed dashboard count. Explicit counts above 10 are estimated at 4 credits. Source: https://docs.firecrawl.dev/api-reference/endpoint/search . Anonymous provider balances remain unknown; local successful-call counters do not measure their true credit consumption.
+
+## Maps, AI answers and email verification (added 2026-12-17)
+
+These three routes have their own engine order, per-engine toggle and timeout (`mapsOrder` / `aiOrder` / `emailOrder`, `mapsTimeoutSec` 30 s, `aiTimeoutSec` 120 s, `emailTimeoutSec` 60 s). Unlike search/fetch/serp, a failure on one of them only cools that route on that engine (for AI: that platform), so a ChatGPT capacity error never pauses the same engine's maps or email route.
+
+| Provider | Route | Endpoint | Credits | Notes |
+| --- | --- | --- | --- | --- |
+| Searlo | Maps | `GET https://api.searlo.tech/api/v1/search/maps?q=&ll=@lat,lng,zoomz&gl=&hl=&limit=&page=` (header `x-api-key`) | 1 | Without `ll` it searches the `gl` country (US-wide `@39.5,-98.35,5z` by default) and ignores a `location` param, so search2api appends a free-text `location` to the query (`dentist in Austin, TX`). |
+| Serper | Maps | `POST https://google.serper.dev/maps {q, ll, gl, hl, page}` (header `X-API-KEY`) | 3 | Verified 2026-12-17: response reports `credits: 3`, ~20 places per page. |
+| Searlo | AI answers | `GET /search/ai/{chatgpt|copilot|gemini}?q=&gl=&hl=` | ChatGPT 8 · Copilot 8 · Gemini 4 | Live answers, typically 15-60 s. `perplexity`, `aimode` and `grok` answer 403 `FEATURE_NOT_AVAILABLE` and are not offered. Accounts that never bought credits get 20 AI answers per UTC day; that 429 cools the platform until 00:00 UTC. `429 AT_CAPACITY` / `503` cool only that platform and do not rotate keys. |
+| Searlo | Email | `POST /email-verifier/verify {email}` | 5 (unknown/error free) | `accept_all` is reported as `catch_all` (raw value in `rawStatus`). `429 VERIFIER_BUSY` (Retry-After ~30 s) cools the route, not the key. |
+| Searlo | Search / SERP | `GET /search/web?q=&limit=&page=&gl=&hl=&dateRestrict=` | 1 per page | Off by default in routing; supports `timeRange` via `dateRestrict` (d1/w1/m1/y1). |
+| Searlo | Balance | `GET /credit/balance` → `data.balance` | free | Shown in the key pool and refreshed with the other free balance endpoints. |
+
+Source: https://searlo.tech/docs/full.md (fetched 2026-12-17).

@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-  <b>把一堆搜索 / 抓取 / SERP 服务，聚合成一个 REST API + MCP Server。</b><br>
+  <b>把一堆搜索 / 抓取 / SERP / 地图 / AI 答案 / 邮箱验证服务，聚合成一个 REST API + MCP Server。</b><br>
   多 Key 池 · 优先级兜底 / 均衡轮询 · 额度与余额监控 · 中文管理台
 </p>
 
@@ -26,20 +26,23 @@
 
 给 AI Agent 接搜索时，单一服务商总会遇到：免费额度用完、限流、某些页面抓不动、SERP 和语义搜索要分开买……
 
-search2api 在本地起一个网关，把多家服务商统一成三种能力，按你排好的顺序自动兜底：
+search2api 在本地起一个网关，把多家服务商统一成六种能力，按你排好的顺序自动兜底：
 
 | 能力 | 用途 | 接口 |
 |---|---|---|
 | **Search** | 面向 Agent 的语义搜索 + 摘要 | `POST /api/v1/search` · MCP `search_web` |
 | **Fetch** | 按 URL 抓取正文，输出 Markdown | `POST /api/v1/fetch` · MCP `fetch_url` |
-| **SERP** | Google 原始自然排名（国家 / 语言 / 条数可选） | `POST /api/v1/serp` |
+| **SERP** | Google 原始自然排名（国家 / 语言 / 条数可选） | `POST /api/v1/serp` · MCP `google_serp` |
+| **Maps** | Google Maps 本地商家：名称、地址、坐标、评分、评论数、类别、电话、网站、placeId、营业状态 | `POST /api/v1/maps` · MCP `search_maps` |
+| **AI 答案** | ChatGPT / Copilot / Gemini 的真实回答 + 引用来源（AI 可见度追踪），平台可单独开关 | `POST /api/v1/ai` · MCP `ai_answer` |
+| **邮箱验证** | valid / invalid / catch_all / unknown + 评分、一次性邮箱、角色账号、MX、邮件服务商，支持批量 | `POST /api/v1/email/verify` · MCP `verify_email` |
 
 ## 特性
 
-- **三条独立路由**：Search、Fetch、SERP 各自一套顺序与开关，互不覆盖。
+- **六条独立路由**：Search、Fetch、SERP、Maps、AI 答案、邮箱验证各自一套顺序、开关与超时，互不覆盖；AI 答案还能按平台（chatgpt / copilot / gemini）单独开关和单独排序。
 - **两种调度策略**：严格优先级（按顺序依次兜底，推荐）或均衡轮询（每次请求轮换平台）。
 - **多 Key 池**：同一引擎可挂多把 Key，单 Key 独立启停、失败冷却、可配出口代理。
-- **额度与余额**：按月 / 按日限额，本地计数 + 支持的平台实时查询余额（如 Keenable、Tavily）。
+- **额度与余额**：按月 / 按日限额，本地计数 + 支持的平台实时查询余额（如 Keenable、Tavily、Serper、Searlo）。
 - **自动兜底可见**：每次返回都带 `attempts`，哪家失败、为什么失败一目了然。
 - **中文管理台**：概览、监控、路由编排、密钥池、调试台、请求历史、选型调研、接入设置。
 - **多种接入方式**：REST API、MCP（Streamable HTTP / stdio）、零依赖 Python CLI，以及给 Claude Code / Codex / OpenCode 用的 Skill（一句话安装）。
@@ -47,20 +50,23 @@ search2api 在本地起一个网关，把多家服务商统一成三种能力，
 
 ## 支持的引擎
 
-| 引擎 | Search | Fetch | SERP | 免 Key 可用 |
-|---|:-:|:-:|:-:|:-:|
-| [Keenable](https://keenable.ai) | ✅ | ✅ | | |
-| [Exa](https://exa.ai) | ✅ | ✅ | | ✅ |
-| [Tavily](https://tavily.com) | ✅ | ✅ | | ✅ |
-| [Firecrawl](https://firecrawl.dev) | ✅ | ✅ | | ✅ |
-| [Parallel](https://parallel.ai) | ✅ | ✅ | | ✅ |
-| [Jina](https://jina.ai) | ✅ | ✅ | ✅ | ✅ |
-| [Serper](https://serper.dev) | ✅ | | ✅ | |
-| [SerpApi](https://serpapi.com) | ✅ | | ✅ | |
-| [Apify](https://apify.com) | ✅ | ✅ | ✅ | |
-| [Google PSE](https://programmablesearchengine.google.com) | ✅ | | ✅ | |
-| [You.com](https://you.com) | ✅ | | | ✅ |
-| DuckDuckGo HTML | ✅ | | | ✅ |
+| 引擎 | Search | Fetch | SERP | Maps | AI 答案 | 邮箱验证 | 免 Key 可用 |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| [Keenable](https://keenable.ai) | ✅ | ✅ | | | | | |
+| [Exa](https://exa.ai) | ✅ | ✅ | | | | | ✅ |
+| [Tavily](https://tavily.com) | ✅ | ✅ | | | | | ✅ |
+| [Firecrawl](https://firecrawl.dev) | ✅ | ✅ | | | | | ✅ |
+| [Parallel](https://parallel.ai) | ✅ | ✅ | | | | | ✅ |
+| [Jina](https://jina.ai) | ✅ | ✅ | ✅ | | | | ✅ |
+| [Serper](https://serper.dev) | ✅ | | ✅ | ✅ | | | |
+| [SerpApi](https://serpapi.com) | ✅ | | ✅ | | | | |
+| [Apify](https://apify.com) | ✅ | ✅ | ✅ | | | | |
+| [Google PSE](https://programmablesearchengine.google.com) | ✅ | | ✅ | | | | |
+| [You.com](https://you.com) | ✅ | | | | | | ✅ |
+| DuckDuckGo HTML | ✅ | | | | | | ✅ |
+| [Searlo](https://searlo.tech) | ✅ | | ✅ | ✅ | ✅ ChatGPT / Copilot / Gemini | ✅ | |
+
+> Searlo 计费（credits）：Search / SERP / Maps 1，AI 答案 Gemini 4、ChatGPT / Copilot 8（每次约 15-60 秒），邮箱验证 5（unknown 不计费）；注册送 3000 credits，未充值账户 AI 答案每天最多 20 次（00:00 UTC 重置）。Serper Maps 每次 3 credits。Searlo 默认只开 Maps / AI / 邮箱三条路由，Search / SERP 需要在「路由编排」里手动打开。
 
 > “免 Key 可用”指服务商提供按 IP 限额的匿名访问，额度和稳定性以各家官方为准，详见 [docs/provider-access.md](docs/provider-access.md)。
 
@@ -110,11 +116,27 @@ curl -s http://127.0.0.1:6277/api/v1/fetch -H "Content-Type: application/json" \
 # SERP
 curl -s http://127.0.0.1:6277/api/v1/serp -H "Content-Type: application/json" \
   -d '{"query":"cloudflare workers pricing","gl":"us","hl":"en","num":10}'
+
+# Maps（ll 视口优先；只给 location 文字时会拼到查询里：“coffee in San Jose, CA”）
+curl -s http://127.0.0.1:6277/api/v1/maps -H "Content-Type: application/json" \
+  -d '{"query":"coffee","ll":"@37.3382,-121.8863,13z","gl":"us","hl":"en","num":10}'
+
+# AI 答案（platform: chatgpt | copilot | gemini；约 15-60 秒，默认超时 120 秒）
+curl -s --max-time 130 http://127.0.0.1:6277/api/v1/ai -H "Content-Type: application/json" \
+  -d '{"query":"best crm for startups","platform":"chatgpt","gl":"us","hl":"en"}'
+
+# 邮箱验证（单个 email，或 emails 数组批量，最多 25 个）
+curl -s http://127.0.0.1:6277/api/v1/email/verify -H "Content-Type: application/json" \
+  -d '{"email":"someone@example.com"}'
 ```
 
 - `provider`：`auto`（按路由兜底）或指定引擎 id（如 `keenable`、`serper`）。
 - Search 还支持 `timeRange`（`day`/`week`/`month`/`year`）或 `startDate` / `endDate`（`YYYY-MM-DD`）。
 - 返回统一包含 `ok`、`engine`、结构化结果、现成的 `markdown` 和 `attempts`。
+- Maps 返回 `places[]`：`position, title, address, lat, lng, rating, reviews, category, phone, website, placeId, cid, hours, openNow, openState, businessStatus`。
+- AI 答案返回 `answer, answerMarkdown, citations[{url,title,domain}], platform, model, related, complete`；`GET /api/v1/ai/platforms` 列出平台及其开关。
+- 邮箱验证返回 `email, status (valid|invalid|catch_all|unknown|error), rawStatus, score, reason, disposable, roleAccount, catchAll, freeProvider, mxFound, smtpCheck, provider, didYouMean`；批量返回 `results[]` 和 `summary`。
+- 超时：Search 20s、Fetch 45s、SERP 90s、Maps 30s、AI 120s、Email 60s（「路由编排」可改，5-300 秒）。AI 的失败（如 429 满载）只冷却该平台，不影响同一引擎的 Maps / 邮箱路由。
 - 部署了 Token 时加上 `-H "Authorization: Bearer <TOKEN>"`。
 
 ### Skill（Claude Code / Codex / OpenCode）
@@ -154,7 +176,7 @@ opencode mcp add search2api --global --url http://127.0.0.1:6277/mcp --header "A
 
 也可以走 stdio：让客户端执行 `node /path/to/search2api/dist/index.js`（不带参数）。
 
-提供的工具：`search_web` · `fetch_url` · `google_serp` · `get_engine_status` · `update_engine_config` · `open_dashboard`。
+提供的工具：`search_web` · `fetch_url` · `google_serp` · `search_maps` · `ai_answer` · `verify_email` · `get_engine_status` · `update_engine_config` · `open_dashboard`。
 
 ### Python CLI
 
@@ -164,6 +186,9 @@ opencode mcp add search2api --global --url http://127.0.0.1:6277/mcp --header "A
 python3 client/search2api.py search "你的问题"
 python3 client/search2api.py fetch  "https://example.com"
 python3 client/search2api.py serp   "SEO 关键词" --gl us --hl en --num 10
+python3 client/search2api.py maps   "coffee" --ll @37.3382,-121.8863,13z     # 或 --location "San Jose, CA"
+python3 client/search2api.py ai     "best crm for startups" --platform gemini
+python3 client/search2api.py email  someone@example.com other@example.com
 ```
 
 从环境变量或 `~/.config/search2api.env` 读取 `SEARCH2API_URL`、`SEARCH2API_TOKEN`、`SEARCH2API_TIMEOUT`。
@@ -204,11 +229,28 @@ search2api 基于 Robin Bially 的 [search-rotation](https://github.com/robin-bi
 
 **search2api** turns many web search, page-extraction and SERP providers into **one REST API and one MCP server**, with a local dashboard (Chinese UI) for key pools, routing order and quotas.
 
-- Three independent routes: **Search**, **Fetch** (URL → Markdown) and **SERP** (raw Google organic rankings).
-- Strict-priority failover or round-robin, per route.
+- Six independent routes: **Search**, **Fetch** (URL → Markdown), **SERP** (raw Google organic rankings), **Maps** (Google Maps local businesses), **AI answers** (what ChatGPT / Copilot / Gemini answer, with cited sources) and **Email verification**.
+- Strict-priority failover or round-robin, per route; AI answers can additionally be switched on/off and ordered per platform.
 - Multiple keys per provider with per-key toggles, cooldowns and optional proxy; monthly/daily limits and live balance checks where supported.
-- Providers: Keenable, Exa, Tavily, Firecrawl, Parallel, Jina, Serper, SerpApi, Apify, Google PSE, You.com, DuckDuckGo.
-- Interfaces: REST (`/api/v1/search|fetch|serp`), MCP over Streamable HTTP (`/mcp`) or stdio, a zero-dependency Python CLI, and an agent **Skill** for Claude Code / Codex / OpenCode with a one-line installer (`install.sh`).
+- Providers: Keenable, Exa, Tavily, Firecrawl, Parallel, Jina, Serper, SerpApi, Apify, Google PSE, You.com, DuckDuckGo, Searlo.
+- Interfaces: REST (`/api/v1/search|fetch|serp|maps|ai|email/verify`), MCP over Streamable HTTP (`/mcp`) or stdio, a zero-dependency Python CLI, and an agent **Skill** for Claude Code / Codex / OpenCode with a one-line installer (`install.sh`).
+
+| Provider | Search | Fetch | SERP | Maps | AI answers | Email verify | Keyless |
+|---|:-:|:-:|:-:|:-:|:-:|:-:|:-:|
+| Keenable | ✅ | ✅ | | | | | |
+| Exa / Tavily / Firecrawl / Parallel | ✅ | ✅ | | | | | ✅ |
+| Jina | ✅ | ✅ | ✅ | | | | ✅ |
+| Serper | ✅ | | ✅ | ✅ (3 credits) | | | |
+| SerpApi / Google PSE | ✅ | | ✅ | | | | |
+| Apify | ✅ | ✅ | ✅ | | | | |
+| You.com / DuckDuckGo | ✅ | | | | | | ✅ |
+| Searlo | ✅ | | ✅ | ✅ (1 credit) | ✅ ChatGPT / Copilot (8) · Gemini (4) | ✅ (5, unknown free) | |
+
+| Route | REST | MCP tool | Default timeout |
+|---|---|---|---|
+| Maps | `POST /api/v1/maps {query, ll?, location?, gl, hl, num, page}` → `places[]` | `search_maps` | 30 s |
+| AI answers | `POST /api/v1/ai {query, platform, gl, hl}` → `answer, answerMarkdown, citations[], platform, model` | `ai_answer` | 120 s |
+| Email | `POST /api/v1/email/verify {email}` or `{emails:[…≤25]}` → `status, score, reason, disposable, roleAccount, catchAll, mxFound, provider` | `verify_email` | 60 s |
 - A simple **monitor** page: request volume, success rate, latency (P50/P95), per-route and per-engine health, recent failures.
 - Binds to `127.0.0.1` by default; any non-loopback bind requires a bearer token (`--token` / `SEARCH2API_TOKEN`).
 

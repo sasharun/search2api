@@ -1,6 +1,6 @@
 ---
 name: search2api
-description: 联网查资料的首选工具：search 搜网页、fetch 抓整页原文转 markdown、serp 查 Google 排名，统一走自建 search2api 网关（Keenable / Exa / Tavily / Jina 等多引擎自动降级）。需要上网查信息、读某个网页全文或看搜索排名时使用。
+description: 联网查资料的首选工具：search 搜网页、fetch 抓整页原文转 markdown、serp 查 Google 排名、maps 查 Google 地图本地商家、ai 看 ChatGPT/Copilot/Gemini 怎么回答、email 验证邮箱，统一走自建 search2api 网关（多引擎自动降级）。需要上网查信息、读网页全文、看搜索排名、找附近商家、做 AI 可见度检查或验证邮箱时使用。
 ---
 
 # search2api
@@ -12,11 +12,17 @@ S2A=~/.agents/skills/search2api/scripts/search2api.py   # Claude Code 下也可�
 python3 $S2A search "完整的问题，带上时间、地区、型号等限定"
 python3 $S2A fetch "https://example.com/some/page"
 python3 $S2A serp "关键词" --gl us --hl en --num 10
+python3 $S2A maps "coffee" --location "San Jose, CA"          # 或 --ll @37.3382,-121.8863,13z
+python3 $S2A ai "best crm for startups" --platform chatgpt     # chatgpt | copilot | gemini
+python3 $S2A email someone@example.com [more@example.com ...]  # 最多 25 个
 ```
 
 - `search`：返回网页链接 + 摘录。网关按后台配置的顺序自动选引擎，某家限流或失效会自动换下一家。
 - `fetch`：返回整页 markdown（保留代码块）。单页被目标站拦截时网关会顺延到下一家抓取引擎。
 - `serp`：返回 Google 自然排名（标题、链接、位置），适合查 SEO 排名；比较慢，最长可能要一两分钟。
+- `maps`：返回 Google Maps 商家列表（名称、地址、坐标、评分、评论数、电话、网站、营业状态）。用 `--ll` 精确定位，或 `--location` 写地点文字；都不给时默认全美范围（按 `--gl` 国家）。
+- `ai`：返回该 AI 助手给普通用户的真实回答和引用来源，用于 AI 可见度 / 品牌提及检查；每次 15-60 秒、消耗 credits（Gemini 4、ChatGPT/Copilot 8），不要拿它当通用大模型调用，也不要并发多次刷同一问题。
+- `email`：返回 valid / invalid / catch_all / unknown 及评分、一次性邮箱、角色账号等；不会发信。每个明确结论消耗 5 credits。
 - 排查时可加 `--provider <引擎id>` 指定单路，例如 `--provider keenable`、`--provider exa`、`--provider tavily`、`--provider jina`。
 - 版本号、价格这类时效信息不要直接采信搜索摘录：能用 `npm view`、`gh api`、官方页面直接查的就去查，或用 `fetch` 打开原文核对日期。
 

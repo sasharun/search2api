@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Thin CLI client for search2api.
 
-Supports three capabilities:
+Supports six capabilities:
   search2api.py search "question" [--provider auto|keenable|exa|jina|...]
   search2api.py fetch URL [--provider auto|keenable|tavily|jina|...]
-  search2api.py serp "keyword" [--gl us] [--hl en] [--num 10] [--provider auto|serper|apify|serpapi|jina]
+  search2api.py serp "keyword" [--gl us] [--hl en] [--num 10] [--provider auto|serper|apify|serpapi|jina|searlo]
+  search2api.py maps "coffee" [--ll @37.3382,-121.8863,13z | --location "San Jose, CA"] [--gl us] [--hl en] [--num 20] [--provider auto|searlo|serper]
+  search2api.py ai "prompt" [--platform chatgpt|copilot|gemini] [--gl us] [--hl en] [--provider auto|searlo]   (15-60 s)
+  search2api.py email someone@example.com [more@example.com ...] [--provider auto|searlo]   (max 25)
 
 Reads SEARCH2API_URL, SEARCH2API_TOKEN, SEARCH2API_TIMEOUT from env or ~/.config/search2api.env
 (legacy WEB_RESEARCH_HUB_* names and ~/.config/web-research-hub.env still work).
@@ -67,15 +70,27 @@ def call_hub(path, payload, timeout=None):
         raise RuntimeError(f"HTTP {e.code} {body}") from None
 
 
+def format_email(r):
+    flags = [f for f, on in (("disposable", r.get("disposable")), ("role", r.get("roleAccount")), ("catch-all", r.get("catchAll")), ("no-mx", r.get("mxFound") is False)) if on]
+    score = f" score={r['score']}" if r.get("score") is not None else ""
+    extra = f" [{', '.join(flags)}]" if flags else ""
+    reason = f" — {r['reason']}" if r.get("reason") else ""
+    prov = f" ({r['provider']})" if r.get("provider") else ""
+    return f"{r.get('email')}: {r.get('status')}{score}{extra}{prov}{reason} via {r.get('engine')}"
+
+
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("search", "fetch", "serp"):
+    if len(argv) < 3 or argv[1] not in ("search", "fetch", "serp", "maps", "ai", "email"):
         print(__doc__, file=sys.stderr)
         return 1
     mode = argv[1]
     provider = "auto"
     gl = "us"
     hl = "en"
-    num = 10
+    num = None
+    platform = "chatgpt"
+    ll = None
+    location = None
     raw = argv[2:]
     args = []
     i = 0
@@ -92,6 +107,15 @@ def main(argv):
         elif raw[i] == "--num" and i + 1 < len(raw):
             num = int(raw[i + 1])
             i += 2
+        elif raw[i] == "--platform" and i + 1 < len(raw):
+            platform = raw[i + 1]
+            i += 2
+        elif raw[i] == "--ll" and i + 1 < len(raw):
+            ll = raw[i + 1]
+            i += 2
+        elif raw[i] == "--location" and i + 1 < len(raw):
+            location = raw[i + 1]
+            i += 2
         else:
             args.append(raw[i])
             i += 1
@@ -100,8 +124,34 @@ def main(argv):
             res = call_hub("/api/v1/search", {"query": " ".join(args), "provider": provider}, timeout=None)
         elif mode == "fetch":
             res = call_hub("/api/v1/fetch", {"url": args[0], "provider": provider}, timeout=None)
+        elif mode == "serp":
+            res = call_hub("/api/v1/serp", {"query": " ".join(args), "gl": gl, "hl": hl, "num": num or 10, "provider": provider}, timeout=190.0)
+        elif mode == "maps":
+            payload = {"query": " ".join(args), "gl": gl, "hl": hl, "provider": provider}
+            if ll:
+                payload["ll"] = ll
+            if location:
+                payload["location"] = location
+            if num:
+                payload["num"] = num
+            res = call_hub("/api/v1/maps", payload, timeout=None)
+        elif mode == "ai":
+            res = call_hub("/api/v1/ai", {"query": " ".join(args), "platform": platform, "gl": gl, "hl": hl, "provider": provider}, timeout=150.0)
         else:
-            res = call_hub("/api/v1/serp", {"query": " ".join(args), "gl": gl, "hl": hl, "num": num, "provider": provider}, timeout=190.0)
+            emails = [a for a in " ".join(args).replace(",", " ").split() if a]
+            payload = {"emails": emails, "provider": provider} if len(emails) > 1 else {"email": emails[0], "provider": provider}
+            res = call_hub("/api/v1/email/verify", payload, timeout=180.0 if len(emails) > 1 else 90.0)
+            if "results" in res:
+                for r in res["results"]:
+                    if r.get("ok"):
+                        print(format_email(r))
+                    else:
+                        print(f"{r.get('email')}: error — {r.get('error')}")
+                return 0 if res.get("ok") else 1
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error") or "hub returned error")
+            print(format_email(res))
+            return 0
         if not res.get("ok"):
             raise RuntimeError(res.get("error") or "hub returned error")
         print(res["markdown"])
