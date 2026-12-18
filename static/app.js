@@ -24,7 +24,7 @@ const state = {
     openRows: new Set(),
   },
   chat: {
-    mode: "search",      // "search" | "fetch" | "serp" | "maps" | "ai" | "email"
+    mode: "search",      // "search" | "fetch" | "serp" | "maps" | "ai" | "email" | "browse"
     provider: "auto",
     platform: "chatgpt", // AI 答案平台
     location: "",        // Maps 地点（文字或 @lat,lng,zoomz）
@@ -45,7 +45,7 @@ const PAGE_META = {
   "/monitor": { title: "监控", desc: "请求量、成功率、耗时与各引擎健康度，30 秒自动刷新" },
   "/routing": { title: "路由编排", desc: "Search、Fetch、SERP、Maps、AI 答案、邮箱验证六个独立面板分别管理优先级与启停" },
   "/keys": { title: "密钥池", desc: "查看各平台已挂载 Key、实时余额、冷却状态与独立出口代理" },
-  "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP / Maps / AI / Email" },
+  "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP / Maps / AI / Email / Browse" },
   "/history": { title: "请求历史", desc: "查看最近 200 条调用记录、耗时与降级详情" },
   "/research": { title: "选型调研", desc: "2026-12-14 实测汇总与免费联网搜索 API 对比库" },
   "/guide": { title: "接入与设置", desc: "Skill 一键安装 · MCP 接入（Claude Code / Codex / OpenCode）· REST API" },
@@ -263,9 +263,9 @@ function getSerpRows() {
 
 /* ---------- 新链路：Maps / AI 答案 / 邮箱验证 ---------- */
 
-const EXTRA_KINDS = ["maps", "ai", "email"];
-const KIND_NAME = { search: "Search", fetch: "Fetch", serp: "SERP", maps: "Maps", ai: "AI 答案", email: "邮箱验证" };
-const KIND_PILL = { search: "pill-search", fetch: "pill-fetch", serp: "pill-serp", maps: "pill-maps", ai: "pill-ai", email: "pill-email" };
+const EXTRA_KINDS = ["maps", "ai", "email", "browse"];
+const KIND_NAME = { search: "Search", fetch: "Fetch", serp: "SERP", maps: "Maps", ai: "AI 答案", email: "邮箱验证", browse: "Browse 浏览器" };
+const KIND_PILL = { search: "pill-search", fetch: "pill-fetch", serp: "pill-serp", maps: "pill-maps", ai: "pill-ai", email: "pill-email", browse: "pill-browse" };
 
 function kindPill(kind) {
   return `<span class="pill ${KIND_PILL[kind] || "pill-muted"}">${esc(KIND_NAME[kind] || kind)}</span>`;
@@ -353,7 +353,7 @@ function renderOverview() {
     .map((e) => {
       const bal = summarizeEngineBalance(e) || (e.keyCount === 0 && e.keyless === "ip" ? "免 Key 模式" : "未查询");
       const cooledCount = (e.keys || []).filter((k) => k.cooledUntil > Date.now()).length;
-      const calls = (e.used?.search || 0) + (e.used?.fetch || 0) + (e.used?.serp || 0) + (e.used?.maps || 0) + (e.used?.ai || 0) + (e.used?.email || 0);
+      const calls = (e.used?.search || 0) + (e.used?.fetch || 0) + (e.used?.serp || 0) + (e.used?.maps || 0) + (e.used?.ai || 0) + (e.used?.email || 0) + (e.used?.browse || 0);
       return `
         <div class="route-row" style="justify-content:space-between">
           <div style="display:flex;align-items:center;gap:10px;min-width:0">
@@ -538,6 +538,8 @@ function renderRouting() {
           <input id="rt-to-ai" type="number" min="5" max="300" value="${s.aiTimeoutSec ?? 120}" style="width:68px" title="AI 答案通常 15-60 秒，建议 ≥ 120">
           <label style="font-size:13px;color:var(--text-2)">Email 超时(秒)：</label>
           <input id="rt-to-email" type="number" min="5" max="300" value="${s.emailTimeoutSec ?? 60}" style="width:68px">
+          <label style="font-size:13px;color:var(--text-2)">Browse 超时(秒)：</label>
+          <input id="rt-to-browse" type="number" min="5" max="300" value="${s.browseTimeoutSec ?? 90}" style="width:68px" title="云浏览器取页，通常 1-10 秒；自带代理的会话模式更慢">
         </div>
         <button class="btn btn-primary btn-sm" data-act="save-routing-settings">保存策略</button>
       </div>
@@ -585,6 +587,10 @@ function renderRouting() {
       ${renderExtraPanel("maps", "Google Maps 本地商家", "地点名称、地址、坐标、评分、电话、网站；ll 视口或地点文字")}
       ${renderExtraPanel("ai", "AI 答案面板", "ChatGPT / Copilot / Gemini 的真实回答与引用来源（约 15-60 秒）")}
       ${renderExtraPanel("email", "邮箱验证面板", "有效 / 无效 / catch-all / unknown，含一次性邮箱与角色账号识别")}
+    </div>
+
+    <div class="three-col" style="margin-top:16px">
+      ${renderExtraPanel("browse", "Browse 云浏览器面板", "真浏览器渲染 JS 页面：Markdown / HTML / 正文 / 链接，或托管截图、PDF（Steel 按次计费）")}
     </div>
   `;
 }
@@ -664,6 +670,7 @@ function renderKeys() {
       const proxyHtml = k.proxyUrlMasked
         ? `<span class="mono" title="${esc(k.proxyUrlMasked)}">${esc(k.proxyUrlMasked)}</span>`
         : '<span class="muted">直连</span>';
+      const browserProxyHtml = k.browserProxyUrlMasked ? `<div class="muted mono" style="font-size:11px" title="浏览器代理（Steel 会话）">🌐 ${esc(k.browserProxyUrlMasked)}</div>` : "";
 
       const kt = state.keyTestOutputs[k.id];
       const ktHtml = kt
@@ -679,7 +686,7 @@ function renderKeys() {
             ${ktHtml}
           </td>
           <td>${balHtml}${aiqHtml}</td>
-          <td>${proxyHtml}</td>
+          <td>${proxyHtml}${browserProxyHtml}</td>
           <td>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
               ${cur.canCheckBalance ? `<button class="btn btn-sm" data-act="key-balance" data-engine="${esc(cur.id)}" data-keyid="${esc(k.id)}">查余额</button>` : ""}
@@ -754,7 +761,11 @@ function renderChat() {
         ? `<select id="chat-platform" title="AI 平台">
              ${(state.config.aiPlatforms || []).map((p) => `<option value="${esc(p.id)}"${c.platform === p.id ? " selected" : ""}${p.enabled ? "" : " disabled"}>${esc(p.id)}${p.enabled ? "" : " (已关闭)"}</option>`).join("")}
            </select>`
-        : "";
+        : c.mode === "browse"
+          ? `<select id="chat-format" title="返回格式">
+               ${["markdown", "readability", "html", "cleaned_html", "links", "screenshot", "pdf"].map((f) => `<option value="${f}"${(c.format || "markdown") === f ? " selected" : ""}>${f}</option>`).join("")}
+             </select>`
+          : "";
 
   const msgsHtml = c.messages.length
     ? c.messages
@@ -771,7 +782,9 @@ function renderChat() {
                       ? `🤖 AI (${m.platform || "chatgpt"})`
                       : m.mode === "email"
                         ? "✉️ Email"
-                        : `📈 SERP (${m.gl || "us"}/${m.hl || "en"} · ${m.num || 10}条)`;
+                        : m.mode === "browse"
+                          ? `🌐 Browse (${m.format || "markdown"})`
+                          : `📈 SERP (${m.gl || "us"}/${m.hl || "en"} · ${m.num || 10}条)`;
             return `
               <div class="msg-user">
                 <div class="msg-user-meta">
@@ -828,6 +841,30 @@ function renderChat() {
                 ${r.mxFound === false ? '<span class="pill pill-err">无 MX</span>' : ""}
               </div>
               ${r.reason ? `<div class="sr-snippet" style="margin-top:6px">${esc(r.reason)}${r.didYouMean ? ` · 你是不是想输入 ${esc(r.didYouMean)}？` : ""}</div>` : ""}`;
+          } else if (m.mode === "browse") {
+            const b = m.browse || {};
+            const raw = b.content || "";
+            body = `
+              <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-bottom:8px">
+                <span class="pill ${b.statusCode && b.statusCode < 400 ? "pill-ok" : "pill-warn"}">HTTP ${esc(b.statusCode ?? "?")}</span>
+                ${b.title ? `<strong>${esc(b.title)}</strong>` : ""}
+                ${b.finalUrl ? `<a class="sr-url" href="${esc(b.finalUrl)}" target="_blank" rel="noreferrer">${esc(b.finalUrl)}</a>` : ""}
+                ${b.blocked ? `<span class="pill pill-err">被拦截：${esc(b.blockedReason || "")}</span>` : ""}
+                ${b.truncated ? `<span class="pill pill-warn">已截断 ${Number(b.contentChars).toLocaleString()}/${Number(b.totalChars).toLocaleString()}</span>` : ""}
+                ${b.mode === "session" ? '<span class="pill pill-muted">会话模式</span>' : ""}
+                ${b.costUsd != null ? `<span class="pill pill-muted">$${esc(b.costUsd)}</span>` : b.estimatedCostUsd != null ? `<span class="pill pill-muted" title="本地估算（Launch 费率）">≈$${esc(b.estimatedCostUsd)}</span>` : ""}
+              </div>
+              ${b.screenshotUrl ? `<div style="margin-bottom:8px"><a href="${esc(b.screenshotUrl)}" target="_blank" rel="noreferrer">🖼️ 截图</a><br><img src="${esc(b.screenshotUrl)}" alt="screenshot" style="max-width:100%;max-height:320px;border:1px solid var(--border);border-radius:6px;margin-top:4px"></div>` : ""}
+              ${b.pdfUrl ? `<div style="margin-bottom:8px"><a href="${esc(b.pdfUrl)}" target="_blank" rel="noreferrer">📑 PDF</a></div>` : ""}
+              ${(b.warnings || []).map((w) => `<div class="sr-snippet" style="color:var(--amber, #f59e0b)">${esc(w)}</div>`).join("")}
+              ${raw ? `<div style="display:flex;justify-content:space-between;align-items:center;margin:8px 0">
+                <span class="muted" style="font-size:12px">共 ${raw.length.toLocaleString()} 字符 · ${esc(b.linksCount ?? 0)} 个链接</span>
+                <div style="display:flex;gap:6px">
+                  <button class="btn btn-sm" data-act="chat-toggle-expand" data-mid="${esc(m.id)}">${m.expanded ? "收起" : "展开全文"}</button>
+                  <button class="btn btn-sm" data-act="chat-copy-md" data-mid="${esc(m.id)}">复制内容</button>
+                </div>
+              </div>
+              <pre class="fetch-md ${m.expanded ? "expanded" : ""}">${esc(raw)}</pre>` : ""}`;
           } else if (m.mode === "search" || m.mode === "serp") {
             const items = m.mode === "serp" ? m.organic || [] : m.items || [];
             body = `<div class="search-results">${items
@@ -895,6 +932,7 @@ function renderChat() {
           <button class="quick-chip" data-act="chat-quick" data-mode="fetch" data-val="https://example.com">📄 Fetch：https://example.com</button>
           <button class="quick-chip" data-act="chat-quick" data-mode="maps" data-val="coffee shops in San Jose, CA">📍 Maps：San Jose 咖啡店</button>
           <button class="quick-chip" data-act="chat-quick" data-mode="email" data-val="support@github.com">✉️ Email：邮箱验证</button>
+          <button class="quick-chip" data-act="chat-quick" data-mode="browse" data-val="https://example.com">🌐 Browse：云浏览器取页</button>
         </div>
       </div>
     `;
@@ -910,6 +948,8 @@ function renderChat() {
             ? "输入要问 AI 助手的问题（每次约 15-60 秒，消耗 credits）..."
             : c.mode === "email"
               ? "输入邮箱，多个用逗号或空格分隔（最多 25 个）"
+              : c.mode === "browse"
+                ? "输入网址，用云浏览器渲染（JS 页面），例如：https://example.com（每次计费）"
               : "输入要抓取全文的网址，例如：https://docs.keenable.ai/api-reference/fetch-post";
 
   return `
@@ -923,6 +963,7 @@ function renderChat() {
             <button class="seg-btn ${c.mode === "maps" ? "active" : ""}" data-act="chat-mode" data-mode="maps">📍 Maps</button>
             <button class="seg-btn ${c.mode === "ai" ? "active" : ""}" data-act="chat-mode" data-mode="ai">🤖 AI</button>
             <button class="seg-btn ${c.mode === "email" ? "active" : ""}" data-act="chat-mode" data-mode="email">✉️ Email</button>
+            <button class="seg-btn ${c.mode === "browse" ? "active" : ""}" data-act="chat-mode" data-mode="browse">🌐 Browse</button>
           </div>
           <select id="chat-provider">${engineOpts}</select>
           ${serpControls}
@@ -965,7 +1006,11 @@ function renderHistory() {
         .join(" ");
       let detail = "";
       if (open) {
-        const preview = h.result?.markdown
+        const bm = h.result?.browse;
+        const browseMeta = bm
+          ? `<div style="margin-top:8px">HTTP ${esc(bm.statusCode ?? "?")} · ${esc(bm.title || "")} · <a href="${esc(bm.finalUrl || "")}" target="_blank" rel="noreferrer">${esc(bm.finalUrl || "")}</a> · ${esc(bm.format)}${bm.truncated ? ` · 截断 ${esc(bm.contentChars)}/${esc(bm.totalChars)}` : ""}${bm.blocked ? ` · <span style="color:var(--red)">被拦截 ${esc(bm.blockedReason || "")}</span>` : ""}${bm.screenshotUrl ? ` · <a href="${esc(bm.screenshotUrl)}" target="_blank" rel="noreferrer">截图</a>` : ""}${bm.pdfUrl ? ` · <a href="${esc(bm.pdfUrl)}" target="_blank" rel="noreferrer">PDF</a>` : ""}${bm.costUsd != null ? ` · $${esc(bm.costUsd)}` : bm.estimatedCostUsd != null ? ` · ≈$${esc(bm.estimatedCostUsd)}` : ""}</div>`
+          : "";
+        const preview = browseMeta + (h.result?.markdown
           ? `<pre class="fetch-md" style="max-height:240px;margin-top:8px">${esc(h.result.markdown.slice(0, 3000))}</pre>`
           : (h.result?.items || h.result?.organic)?.length
             ? `<div style="margin-top:8px;display:flex;flex-direction:column;gap:6px">${(h.result.items || h.result.organic).map((it, i) => `<div>${h.kind === "serp" ? `<strong>#${it.position ?? i + 1}</strong> ` : ""}<a href="${esc(it.url)}" target="_blank" rel="noreferrer">${esc(it.title)}</a> <span class="muted">(${esc(it.url)})</span></div>`).join("")}</div>`
@@ -975,7 +1020,7 @@ function renderHistory() {
                 ? `<pre class="fetch-md" style="max-height:240px;margin-top:8px;white-space:pre-wrap">${esc(h.result.answer)}</pre>${(h.result.citations || []).map((ct, i) => `<div>[${i + 1}] <a href="${esc(ct.url)}" target="_blank" rel="noreferrer">${esc(ct.title || ct.url)}</a></div>`).join("")}`
                 : h.result?.email
                   ? `<div style="margin-top:8px">${esc(h.result.email.email)}: <strong>${esc(h.result.email.status)}</strong>${h.result.email.score != null ? ` · score ${esc(h.result.email.score)}` : ""}${h.result.email.reason ? ` · ${esc(h.result.email.reason)}` : ""}</div>`
-                  : "";
+                  : "");
         detail = `
           <div class="hist-body">
             <div><strong>执行链路：</strong> ${attemptsHtml || '<span class="muted">无</span>'}</div>
@@ -1010,6 +1055,7 @@ function renderHistory() {
           <button class="seg-btn ${f.kind === "maps" ? "active" : ""}" data-act="hist-kind" data-kind="maps">Maps</button>
           <button class="seg-btn ${f.kind === "ai" ? "active" : ""}" data-act="hist-kind" data-kind="ai">AI</button>
           <button class="seg-btn ${f.kind === "email" ? "active" : ""}" data-act="hist-kind" data-kind="email">Email</button>
+          <button class="seg-btn ${f.kind === "browse" ? "active" : ""}" data-act="hist-kind" data-kind="browse">Browse</button>
         </div>
         <select id="hist-engine">${engineOpts}</select>
         <input id="hist-q" type="text" placeholder="搜索关键词或 URL..." value="${esc(f.q)}" style="flex:1;min-width:180px">
@@ -1281,7 +1327,7 @@ function renderResearch() {
 /* ---------- 监控（简化版：KPI + 趋势 + 引擎健康 + 最近错误） ---------- */
 
 const MON_RANGES = [["24h", "24 小时"], ["7d", "7 天"], ["30d", "30 天"]];
-const KIND_LABEL = { search: "Search 搜索", fetch: "Fetch 抓取", serp: "SERP 排名", maps: "Maps 地图", ai: "AI 答案", email: "邮箱验证" };
+const KIND_LABEL = { search: "Search 搜索", fetch: "Fetch 抓取", serp: "SERP 排名", maps: "Maps 地图", ai: "AI 答案", email: "邮箱验证", browse: "Browse 浏览器" };
 
 async function loadMonitor(silent = true) {
   const m = state.monitor;
@@ -1363,7 +1409,7 @@ function renderMonitor() {
   const kpi = (label, val, meta, cls = "") => `<div class="card"><div class="kpi-label">${label}</div><div class="kpi-val ${cls}">${val}</div><div class="kpi-meta">${meta}</div></div>`;
   const rateCls = !s.n ? "" : s.successRate >= 95 ? "mon-good" : s.successRate >= 80 ? "mon-warn" : "mon-bad";
 
-  const kinds = ["search", "fetch", "serp", "maps", "ai", "email"].map((k) => {
+  const kinds = ["search", "fetch", "serp", "maps", "ai", "email", "browse"].map((k) => {
     const c = d.kinds[k] || { n: 0, ok: 0, err: 0, avgMs: 0, successRate: 0 };
     const h = monHealth(c);
     return `<div class="mon-kind"><div class="mon-kind-top"><span class="pill pill-${k}">${KIND_LABEL[k]}</span><span class="pill ${h.pill}">${h.label}</span></div>
@@ -1459,6 +1505,10 @@ codex mcp add search2api --url ${origin}/mcp --bearer-token-env-var SEARCH2API_T
   -H "Content-Type: application/json" \\
   -H "Authorization: Bearer ${T}" \\
   -d '{"email":"someone@example.com"}'`,
+    curlBrowse: `curl -s ${origin}/api/v1/browse \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${T}" \\
+  -d '{"url":"https://example.com","format":"markdown","maxChars":20000}'`,
   };
 }
 
@@ -1508,7 +1558,8 @@ function renderGuide() {
     <strong>Google SERP POST /api/v1/serp</strong>${codeBox("curlSerp", c.curlSerp)}
     <strong>Google Maps POST /api/v1/maps</strong>${codeBox("curlMaps", c.curlMaps)}
     <strong>AI 答案 POST /api/v1/ai（platform: chatgpt / copilot / gemini，约 15-60 秒）</strong>${codeBox("curlAi", c.curlAi)}
-    <strong>邮箱验证 POST /api/v1/email/verify（批量用 {"emails":[...]}，最多 25 个）</strong>${codeBox("curlEmail", c.curlEmail)}`;
+    <strong>邮箱验证 POST /api/v1/email/verify（批量用 {"emails":[...]}，最多 25 个）</strong>${codeBox("curlEmail", c.curlEmail)}
+    <strong>云浏览器取页 POST /api/v1/browse（format: markdown / html / cleaned_html / readability / links / screenshot / pdf；Steel 按次计费）</strong>${codeBox("curlBrowse", c.curlBrowse)}`;
 
   return `
     <div class="stack">
@@ -1607,6 +1658,10 @@ function openEditKeyModal(engineId, keyId) {
         <input type="text" name="proxyUrl" placeholder="${k.proxyUrlMasked ? "当前：" + esc(k.proxyUrlMasked) + "（留空保持不变，填 clear 清除）" : "http://user:pass@host:port"}">
         <div class="form-hint">若想清除已配代理，输入 <code>clear</code> 后保存。</div>
       </div>
+      ${engineId === "steel" ? `<div class="form-group">
+        <label>浏览器代理（Steel 会话用的自有代理，免费；设置后此 Key 的 Browse 走会话模式）</label>
+        <input type="text" name="browserProxyUrl" placeholder="${k.browserProxyUrlMasked ? "当前：" + esc(k.browserProxyUrlMasked) + "（留空保持不变，填 clear 清除）" : "http://user:pass@host:port 或 socks5://..."}">
+      </div>` : ""}
       ${engineId === "searlo" ? `<div class="form-group">
         <label>AI 答案每日上限（UTC 日；留空 = 默认 20，0 = 不限，充值账户可设 0）</label>
         <input type="number" min="0" step="1" name="aiDailyLimit" value="${k.aiDailyLimit === null ? 0 : k.aiDailyLimit ?? ""}" placeholder="20">
@@ -1655,11 +1710,11 @@ async function runChatRequest(mode, provider, input) {
   const num = state.chat.num || 10;
   const platform = state.chat.platform || "chatgpt";
   const location = (state.chat.location || "").trim();
-  state.chat.messages.push({ id: "u_" + Date.now(), role: "user", mode, provider, gl, hl, num, platform, location, input: text, ts: now });
+  state.chat.messages.push({ id: "u_" + Date.now(), role: "user", mode, provider, gl, hl, num, platform, location, format: state.chat.format || "markdown", input: text, ts: now });
   state.chat.loading = true;
   render();
   try {
-    const ep = { search: "/api/v1/search", fetch: "/api/v1/fetch", serp: "/api/v1/serp", maps: "/api/v1/maps", ai: "/api/v1/ai", email: "/api/v1/email/verify" }[mode];
+    const ep = { search: "/api/v1/search", fetch: "/api/v1/fetch", serp: "/api/v1/serp", maps: "/api/v1/maps", ai: "/api/v1/ai", email: "/api/v1/email/verify", browse: "/api/v1/browse" }[mode];
     const emails = mode === "email" ? text.split(/[\s,;]+/).filter(Boolean) : [];
     const payload =
       mode === "search"
@@ -1672,7 +1727,9 @@ async function runChatRequest(mode, provider, input) {
               ? { query: text, platform, provider }
               : mode === "email"
                 ? emails.length > 1 ? { emails, provider } : { email: emails[0] || text, provider }
-                : { query: text, gl, hl, num, provider };
+                : mode === "browse"
+                  ? { url: text, format: state.chat.format || "markdown", provider }
+                  : { query: text, gl, hl, num, provider };
     const res = await fetch(ep, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -1705,6 +1762,7 @@ async function runChatRequest(mode, provider, input) {
       answerMarkdown: data.answerMarkdown || data.answer || "",
       citations: data.citations || [],
       emailResult: mode === "email" && !data.results ? data : null,
+      browse: mode === "browse" && data.ok ? data : null,
     });
     if (mode === "email" && Array.isArray(data.results)) {
       // 批量：每个邮箱一条结果，便于逐个查看
@@ -1791,7 +1849,7 @@ document.addEventListener("click", async (ev) => {
   if (act === "route-test") {
     const kind = actEl.dataset.kind;
     const id = actEl.dataset.id;
-    if ((kind === "ai" || kind === "email") && !confirm(kind === "ai" ? "AI 答案实测会消耗 credits（Searlo Gemini 4 / ChatGPT 8），约 15-60 秒，继续？" : "邮箱验证实测会消耗 credits（Searlo 5，unknown 免费），继续？")) return;
+    if ((kind === "ai" || kind === "email" || kind === "browse") && !confirm(kind === "ai" ? "AI 答案实测会消耗 credits（Searlo Gemini 4 / ChatGPT 8），约 15-60 秒，继续？" : kind === "browse" ? "Browse 实测会调用 Steel /scrape（约 $0.005 + 几秒浏览器时长），继续？" : "邮箱验证实测会消耗 credits（Searlo 5，unknown 免费），继续？")) return;
     const k = `${kind}:${id}`;
     state.testOutputs[k] = { loading: true };
     render();
@@ -1812,7 +1870,9 @@ document.addEventListener("click", async (ev) => {
                   ? `回答 ${r.chars} 字符 · ${r.count} 个来源`
                   : kind === "email"
                     ? "验证完成"
-                    : `返回 ${r.count} 条结果`,
+                    : kind === "browse"
+                      ? `取到 ${r.chars} 字符 · ${r.count ?? 0} 个链接`
+                      : `返回 ${r.count} 条结果`,
         preview: r.preview,
         error: r.error,
       };
@@ -1833,10 +1893,11 @@ document.addEventListener("click", async (ev) => {
     const mapsTimeoutSec = Number($("#rt-to-maps").value);
     const aiTimeoutSec = Number($("#rt-to-ai").value);
     const emailTimeoutSec = Number($("#rt-to-email").value);
+    const browseTimeoutSec = Number($("#rt-to-browse").value);
     try {
       await api("/api/settings", {
         method: "PUT",
-        body: { routingMode, defaultNumResults, searchTimeoutSec, fetchTimeoutSec, serpTimeoutSec, mapsTimeoutSec, aiTimeoutSec, emailTimeoutSec },
+        body: { routingMode, defaultNumResults, searchTimeoutSec, fetchTimeoutSec, serpTimeoutSec, mapsTimeoutSec, aiTimeoutSec, emailTimeoutSec, browseTimeoutSec },
       });
       await refreshAll(true);
       toast("ok", "调度策略与超时已保存");
@@ -1966,7 +2027,7 @@ document.addEventListener("click", async (ev) => {
   if (act === "chat-copy-md") {
     const msg = state.chat.messages.find((m) => m.id === actEl.dataset.mid);
     if (msg) {
-      await navigator.clipboard.writeText(msg.rawMarkdown || msg.markdown || "");
+      await navigator.clipboard.writeText(msg.browse?.content || msg.rawMarkdown || msg.markdown || "");
       toast("ok", "Markdown 已复制");
     }
     return;
@@ -2073,6 +2134,10 @@ document.addEventListener("change", async (ev) => {
     state.chat.platform = el.value;
     return;
   }
+  if (el.id === "chat-format") {
+    state.chat.format = el.value;
+    return;
+  }
   if (el.id === "chat-location") {
     state.chat.location = el.value;
     return;
@@ -2160,6 +2225,11 @@ document.addEventListener("submit", async (ev) => {
     const proxy = String(fd.get("proxyUrl") || "").trim();
     if (proxy.toLowerCase() === "clear") body.proxyUrl = "";
     else if (proxy) body.proxyUrl = proxy;
+    if (fd.has("browserProxyUrl")) {
+      const bp = String(fd.get("browserProxyUrl") || "").trim();
+      if (bp.toLowerCase() === "clear") body.browserProxyUrl = "";
+      else if (bp) body.browserProxyUrl = bp;
+    }
     if (fd.has("aiDailyLimit")) {
       const raw = String(fd.get("aiDailyLimit") || "").trim();
       body.aiDailyLimit = raw === "" ? "default" : Number(raw);
