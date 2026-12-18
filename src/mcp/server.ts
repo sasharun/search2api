@@ -35,7 +35,9 @@ async function withRouterDiagnostics<T>(operation: Promise<T>): Promise<T> {
   try { return await operation; }
   catch (error) {
     if (error instanceof RouterError && error.attempts.length) {
-      throw new Error(`${error.message}\n${error.attempts.map(a => `${a.engine}: ${a.error ?? (a.ok ? "ok" : "fehlgeschlagen")}`).join("\n")}`);
+      const flags = error.details?.maybeCharged ? "\nmaybeCharged: the provider may still finish and bill this request; it was not retried." : "";
+      const reset = typeof error.details?.resetAt === "string" ? `\nquota resets at ${error.details.resetAt}` : "";
+      throw new Error(`${error.message}\n${error.attempts.map(a => `${a.engine}: ${a.error ?? (a.ok ? "ok" : "fehlgeschlagen")}`).join("\n")}${flags}${reset}`);
     }
     throw error;
   }
@@ -114,13 +116,16 @@ export function buildMcpServer(deps: McpDeps): McpServer {
         hl: z.string().min(2).max(8).optional().describe("Google interface language, e.g. en, de, zh-cn. Default en."),
         num: z.number().int().min(1).max(100).optional().describe("Number of organic results wanted (1-100). Default 10."),
         page: z.number().int().min(1).max(10).optional().describe("Result page, starting at 1. Default 1."),
+        tbs: z.string().max(80).optional().describe("Serper-style time filter: qdr:h, qdr:d, qdr:w, qdr:m, qdr:y, optionally with a number (qdr:d3). Unsupported parts are dropped with a warning."),
+        location: z.string().max(120).optional().describe("Country ('Germany') or city/state ('Austin, Texas, United States'). Country-only providers (Searlo) are skipped for city/state locations."),
+        rich: z.boolean().optional().describe("Full results page: local pack, People Also Ask, knowledge graph, related searches, AI Overview. Costs more (Searlo 3 credits/page)."),
         engine: z.string().optional().describe("Preferred SERP engine id from get_engine_status; only moves it to the front, failover stays active."),
       },
     },
-    async ({ query, gl, hl, num, page, engine }, extra) => {
+    async ({ query, gl, hl, num, page, tbs, location, rich, engine }, extra) => {
       const country = (gl ?? "us").toLowerCase();
       const lang = (hl ?? "en").toLowerCase();
-      const r = await withRouterDiagnostics(deps.router.serp({ query, gl: country, hl: lang, num: num ?? 10, page: page ?? 1 }, { preferEngine: engine, signal: deps.requestSignal ? AbortSignal.any([extra.signal, deps.requestSignal]) : extra.signal }));
+      const r = await withRouterDiagnostics(deps.router.serp({ query, gl: country, hl: lang, num: num ?? 10, page: page ?? 1, ...(tbs ? { tbs } : {}), ...(location ? { location } : {}), ...(rich ? { rich } : {}) }, { preferEngine: engine, signal: deps.requestSignal ? AbortSignal.any([extra.signal, deps.requestSignal]) : extra.signal }));
       const lines = r.organic.map((it) => {
         const snip = it.snippet ? `\n   ${it.snippet.replace(/\s+/g, " ").slice(0, 300)}` : "";
         return `${it.position}. ${it.title}\n   ${it.url}${it.date ? `\n   Date: ${it.date}` : ""}${snip}`;
@@ -128,9 +133,19 @@ export function buildMcpServer(deps: McpDeps): McpServer {
       const failover = r.attempts.filter((a) => !a.ok).map((a) => `${a.engine}: ${a.error}`);
       const head = [`Google SERP "${query}" [${country}/${lang}] via ${r.engine} (${r.organic.length} organic results${r.totalResults ? `, about ${r.totalResults} total` : ""})`];
       if (failover.length) head.push(`Failover after: ${failover.join("; ")}`);
+      if (r.warnings?.length) head.push(`Warnings: ${r.warnings.join("; ")}`);
+      const richParts: string[] = [];
+      if (r.aiOverview?.text) richParts.push(`AI Overview: ${r.aiOverview.text.slice(0, 1200)}${r.aiOverview.references.length ? `\n${r.aiOverview.references.slice(0, 10).map((x, i) => `  [${i + 1}] ${x.title ? `${x.title} — ` : ""}${x.url}`).join("\n")}` : ""}`);
+      if (r.places?.length) richParts.push(`Local pack:\n${r.places.map((p) => `  ${p.position}. ${p.title}${p.rating ? ` ★${p.rating}` : ""}${p.address ? ` — ${p.address}` : ""}`).join("\n")}`);
+      if (r.peopleAlsoAsk?.length) richParts.push(`People also ask:\n${r.peopleAlsoAsk.map((q) => `  - ${q.question}`).join("\n")}`);
+      if (r.relatedSearches?.length) richParts.push(`Related searches: ${r.relatedSearches.map((q) => q.query).join(" | ")}`);
       return {
-        structuredContent: { engine: r.engine, query, gl: country, hl: lang, organic: r.organic },
-        content: [{ type: "text", text: [...head, lines.join("\n") || "No organic results."].join("\n\n") }],
+        structuredContent: {
+          engine: r.engine, query, gl: country, hl: lang, organic: r.organic,
+          ...(r.warnings?.length ? { warnings: r.warnings } : {}),
+          ...(rich ? { places: r.places ?? [], peopleAlsoAsk: r.peopleAlsoAsk ?? [], knowledgeGraph: r.knowledgeGraph ?? null, relatedSearches: r.relatedSearches ?? [], aiOverview: r.aiOverview ?? null, answerBox: r.answerBox ?? null } : {}),
+        },
+        content: [{ type: "text", text: [...head, lines.join("\n") || "No organic results.", ...richParts].join("\n\n") }],
       };
     },
   );
@@ -185,23 +200,35 @@ export function buildMcpServer(deps: McpDeps): McpServer {
       title: "AI Assistant Answer",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       description:
-        "Ask a public AI assistant (ChatGPT, Microsoft Copilot or Google Gemini) a prompt and get the answer it shows its own users, with the sources it cited. Use it for AI-visibility / brand-mention tracking or to compare what each assistant says; it is not a general LLM call. Answers are generated live, take 15-60 seconds, vary between runs and cost provider credits (Searlo: Gemini 4, ChatGPT/Copilot 8). Platforms can be switched off in the dashboard; a disabled or unknown platform returns an error listing the valid ones.",
+        "Ask a public AI assistant (ChatGPT, Microsoft Copilot or Google Gemini) a prompt and get the answer it shows its own users, with the sources it cited. Use it for AI-visibility / brand-mention tracking or to compare what each assistant says; it is not a general LLM call. Answers are generated live, take 15-60 seconds (Gemini sometimes ~120 s), vary between runs and cost provider credits (Searlo: Gemini 4, ChatGPT/Copilot 8; accounts that never bought credits get 20 Searlo AI answers per UTC day). A timed-out answer may still be billed and is never retried automatically. Platforms can be switched off in the dashboard; a disabled or unknown platform returns an error listing the valid ones.",
       inputSchema: {
         query: z.string().min(1).max(500).describe("The prompt, as a user would type it"),
         platform: z.string().optional().describe("chatgpt (default), copilot or gemini"),
         gl: z.string().min(2).max(5).optional().describe("Country code (best effort)"),
         hl: z.string().min(2).max(8).optional().describe("Language to ask in"),
+        fresh: z.boolean().optional().describe("Skip the provider's ~1 h answer cache and force a new run (billed as usual)."),
+        retryIncomplete: z.boolean().optional().describe("If the answer looks cut short, retry once with a fresh run (billed again). Default false."),
         engine: z.string().optional().describe("Preferred provider id; failover stays active."),
       },
     },
-    async ({ query, platform, gl, hl, engine }, extra) => {
-      const r = await withRouterDiagnostics(deps.router.aiAnswer({ query, platform: platform ?? "chatgpt", gl, hl }, { preferEngine: engine, signal: signalOf(extra) }));
-      const head = [`${r.platform} answer via ${r.engine}${r.model ? ` (model ${r.model})` : ""}${r.complete === false ? " [may be cut short]" : ""}`];
+    async ({ query, platform, gl, hl, fresh, retryIncomplete, engine }, extra) => {
+      const r = await withRouterDiagnostics(deps.router.aiAnswer({ query, platform: platform ?? "chatgpt", gl, hl, ...(fresh ? { fresh } : {}), ...(retryIncomplete ? { retryIncomplete } : {}) }, { preferEngine: engine, signal: signalOf(extra) }));
+      const head = [`${r.platform} answer via ${r.engine}${r.model ? ` (model ${r.model})` : ""}${r.complete === false ? ` [may be cut short${r.truncatedReason ? `: ${r.truncatedReason}` : ""}]` : ""}${r.cached ? " [cached]" : ""}`];
+      if (r.quota) head.push(`AI quota (${r.quota.engine}): ${r.quota.usedToday}/${r.quota.dailyLimit ?? "unlimited"} today, resets ${r.quota.resetAt}`);
       const fo = failoverLine(r.attempts);
       if (fo) head.push(fo);
       const cites = r.citations.map((c, i) => `[${i + 1}] ${c.title ? `${c.title} — ` : ""}${c.url}`).join("\n");
       return {
-        structuredContent: { engine: r.engine, platform: r.platform, model: r.model ?? "", answer: r.answer, answerMarkdown: r.answerMarkdown, citations: r.citations },
+        structuredContent: {
+          engine: r.engine, platform: r.platform, model: r.model ?? "", answer: r.answer, answerMarkdown: r.answerMarkdown, citations: r.citations,
+          ...(r.sources ? { sources: r.sources } : {}),
+          ...(r.related ? { related: r.related } : {}),
+          ...(r.complete !== undefined ? { complete: r.complete } : {}),
+          ...(r.truncated ? { truncated: true, truncatedReason: r.truncatedReason } : {}),
+          ...(r.cached !== undefined ? { cached: r.cached } : {}),
+          ...(r.creditsDeducted !== undefined ? { creditsDeducted: r.creditsDeducted } : {}),
+          ...(r.quota ? { quota: r.quota } : {}),
+        },
         content: [{ type: "text", text: [...head, r.answerMarkdown, cites ? `Sources:\n${cites}` : "No sources cited."].join("\n\n") }],
       };
     },

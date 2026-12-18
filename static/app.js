@@ -656,6 +656,11 @@ function renderKeys() {
           ? `<div style="font-weight:600;color:${k.balance.ok ? "var(--green)" : "var(--red)"}">${esc(k.balance.label)}</div><div class="muted" style="font-size:11px">更新于 ${fmtTime(k.balance.checkedAt)}</div>`
           : '<span class="muted">未查询</span>';
 
+      const aiq = k.aiQuota;
+      const aiqHtml = aiq
+        ? `<div class="muted" style="font-size:11px" title="AI 答案额度（按 UTC 日本地计数）">AI 今日 ${aiq.usedToday}/${aiq.dailyLimit ?? "∞"} · ${aiq.cooledUntil ? "已满，" : ""}${fmtTime(aiq.cooledUntil || aiq.resetAt)} 重置</div>`
+        : "";
+
       const proxyHtml = k.proxyUrlMasked
         ? `<span class="mono" title="${esc(k.proxyUrlMasked)}">${esc(k.proxyUrlMasked)}</span>`
         : '<span class="muted">直连</span>';
@@ -673,7 +678,7 @@ function renderKeys() {
             <div class="mono muted">${esc(k.keyMasked)} ${k.baseUrl ? `<span class="pill pill-muted" style="font-size:10.5px;padding:1px 6px;margin-left:4px" title="自定义端点">${esc(k.baseUrl)}</span>` : ""}</div>
             ${ktHtml}
           </td>
-          <td>${balHtml}</td>
+          <td>${balHtml}${aiqHtml}</td>
           <td>${proxyHtml}</td>
           <td>
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
@@ -1602,6 +1607,10 @@ function openEditKeyModal(engineId, keyId) {
         <input type="text" name="proxyUrl" placeholder="${k.proxyUrlMasked ? "当前：" + esc(k.proxyUrlMasked) + "（留空保持不变，填 clear 清除）" : "http://user:pass@host:port"}">
         <div class="form-hint">若想清除已配代理，输入 <code>clear</code> 后保存。</div>
       </div>
+      ${engineId === "searlo" ? `<div class="form-group">
+        <label>AI 答案每日上限（UTC 日；留空 = 默认 20，0 = 不限，充值账户可设 0）</label>
+        <input type="number" min="0" step="1" name="aiDailyLimit" value="${k.aiDailyLimit === null ? 0 : k.aiDailyLimit ?? ""}" placeholder="20">
+      </div>` : ""}
       <details class="advanced" ${k.baseUrl ? "open" : ""}>
         <summary>高级选项：自定义端点</summary>
         <div class="form-group" style="margin-top:10px;margin-bottom:0">
@@ -2151,6 +2160,10 @@ document.addEventListener("submit", async (ev) => {
     const proxy = String(fd.get("proxyUrl") || "").trim();
     if (proxy.toLowerCase() === "clear") body.proxyUrl = "";
     else if (proxy) body.proxyUrl = proxy;
+    if (fd.has("aiDailyLimit")) {
+      const raw = String(fd.get("aiDailyLimit") || "").trim();
+      body.aiDailyLimit = raw === "" ? "default" : Number(raw);
+    }
     try {
       await api(`/api/keys/${encodeURIComponent(form.dataset.engine)}/${encodeURIComponent(form.dataset.keyid)}`, {
         method: "PATCH",

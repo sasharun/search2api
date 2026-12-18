@@ -35,7 +35,7 @@ export interface WebDeps {
   monitor?(range: string, tzOffsetMin: number): unknown;
 }
 
-function routerStatus(code: RouterErrorCode): 400 | 502 | 503 | 504 {
+function routerStatus(code: RouterErrorCode): 400 | 429 | 502 | 503 | 504 {
   switch (code) {
     case "INVALID_INPUT":
     case "UNKNOWN_PROVIDER":
@@ -44,6 +44,8 @@ function routerStatus(code: RouterErrorCode): 400 | 502 | 503 | 504 {
       return 503;
     case "TIMEOUT":
       return 504;
+    case "QUOTA_EXHAUSTED":
+      return 429;
     default:
       return 502;
   }
@@ -99,7 +101,7 @@ export function formatMapsMarkdown(engine: string, places: MapsPlace[], attempts
 
 export function formatAiMarkdown(engine: string, r: AiOutcome, attempts: { engine: string; ok: boolean; error?: string }[]): string {
   const cites = r.citations.map((c, i) => `[${i + 1}] ${c.title ? `${c.title} — ` : ""}${c.url}`);
-  return `<!-- ai answer from ${r.platform} via ${engine}${failNote(attempts)} -->\n${r.answerMarkdown}${cites.length ? `\n\nSources:\n${cites.join("\n")}` : ""}`;
+  return `<!-- ai answer from ${r.platform} via ${engine}${failNote(attempts)}${r.truncated ? ` [may be cut short: ${r.truncatedReason ?? ""}]` : ""} -->\n${r.answerMarkdown}${cites.length ? `\n\nSources:\n${cites.join("\n")}` : ""}`;
 }
 
 function parseNum(v: unknown, min: number, max: number): number | undefined {
@@ -158,7 +160,7 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
       fetchTimeoutSec: cfg.settings.fetchTimeoutSec ?? 45,
       serpTimeoutSec: cfg.settings.serpTimeoutSec ?? 90,
       mapsTimeoutSec: cfg.settings.mapsTimeoutSec ?? 30,
-      aiTimeoutSec: cfg.settings.aiTimeoutSec ?? 120,
+      aiTimeoutSec: cfg.settings.aiTimeoutSec ?? 200,
       emailTimeoutSec: cfg.settings.emailTimeoutSec ?? 60,
       aiPlatforms: cfg.settings.aiPlatforms ?? {},
       monthlyLimits: cfg.settings.monthlyLimits,
@@ -316,9 +318,17 @@ export function buildWebApp(deps: WebDeps) {
           ? body.engine.trim()
           : "";
     const onlyEngine = provider && provider !== "auto" ? provider : undefined;
+    // Serper-compatible extras: tbs (qdr:h/d/w/m/y[N]), location (country or city), rich full SERP.
+    const tbs = typeof body?.tbs === "string" && body.tbs.trim() ? body.tbs.trim() : undefined;
+    const location = typeof body?.location === "string" && body.location.trim() ? body.location.trim() : undefined;
+    const rich = body?.rich === true;
+    const aiOverview = typeof body?.aiOverview === "boolean" ? body.aiOverview : undefined;
     const started = Date.now();
     try {
-      const res = await deps.router.serp({ query, gl, hl, num, page }, { onlyEngine, signal: c.req.raw.signal });
+      const res = await deps.router.serp(
+        { query, gl, hl, num, page, ...(tbs ? { tbs } : {}), ...(location ? { location } : {}), ...(rich ? { rich } : {}), ...(rich && aiOverview !== undefined ? { aiOverview } : {}) },
+        { onlyEngine, signal: c.req.raw.signal },
+      );
       return c.json({
         ok: true,
         engine: res.engine,
@@ -328,17 +338,24 @@ export function buildWebApp(deps: WebDeps) {
         page,
         requestedNum: num,
         pagesFetched: res.pagesFetched ?? 1,
+        ...(tbs ? { tbs } : {}),
+        ...(location ? { location } : {}),
         totalResults: res.totalResults ?? null,
         organic: res.organic,
+        ...(res.warnings?.length ? { warnings: res.warnings } : {}),
+        ...(res.places !== undefined ? { places: res.places } : {}),
+        ...(res.peopleAlsoAsk !== undefined ? { peopleAlsoAsk: res.peopleAlsoAsk } : {}),
+        ...(res.knowledgeGraph !== undefined ? { knowledgeGraph: res.knowledgeGraph } : {}),
+        ...(res.relatedSearches !== undefined ? { relatedSearches: res.relatedSearches } : {}),
+        ...(res.aiOverview !== undefined ? { aiOverview: res.aiOverview } : {}),
+        ...(rich || res.answerBox !== undefined ? { answerBox: res.answerBox ?? null } : {}),
+        ...(res.creditsDeducted !== undefined ? { creditsDeducted: res.creditsDeducted } : {}),
         markdown: formatSerpMarkdown(res.engine, res.organic, res.attempts),
         attempts: res.attempts,
         ms: Date.now() - started,
       });
     } catch (err) {
-      const code: RouterErrorCode = err instanceof RouterError ? err.code : "UPSTREAM_FAILURE";
-      const attempts = err instanceof RouterError ? err.attempts : [];
-      const message = err instanceof Error ? err.message : String(err);
-      return c.json({ ok: false, code, error: message, attempts, ms: Date.now() - started }, routerStatus(code));
+      return routerFail(c, err, started);
     }
   });
 
@@ -350,7 +367,8 @@ export function buildWebApp(deps: WebDeps) {
     const code: RouterErrorCode = err instanceof RouterError ? err.code : "UPSTREAM_FAILURE";
     const attempts = err instanceof RouterError ? err.attempts : [];
     const message = err instanceof Error ? err.message : String(err);
-    return c.json({ ok: false, code, error: message, attempts, ms: Date.now() - started, ...extra }, routerStatus(code));
+    const details = err instanceof RouterError && err.details ? err.details : {};
+    return c.json({ ok: false, code, error: message, attempts, ms: Date.now() - started, ...details, ...extra }, routerStatus(code));
   };
 
   // Google Maps / local business search: normalized places list.
@@ -395,9 +413,15 @@ export function buildWebApp(deps: WebDeps) {
     const platform = typeof body?.platform === "string" && body.platform.trim() ? body.platform.trim().toLowerCase() : "chatgpt";
     const gl = typeof body?.gl === "string" && body.gl.trim() ? body.gl.trim().toLowerCase() : undefined;
     const hl = typeof body?.hl === "string" && body.hl.trim() ? body.hl.trim().toLowerCase() : undefined;
+    // fresh: skip the provider's answer cache (Searlo cache=false, billed). retryIncomplete: one fresh retry of a cut-short answer.
+    const fresh = body?.fresh === true || body?.cache === false;
+    const retryIncomplete = body?.retryIncomplete === true;
     const started = Date.now();
     try {
-      const res = await deps.router.aiAnswer({ query, platform, gl, hl }, { onlyEngine: providerOf(body), signal: c.req.raw.signal });
+      const res = await deps.router.aiAnswer(
+        { query, platform, gl, hl, ...(fresh ? { fresh } : {}), ...(retryIncomplete ? { retryIncomplete } : {}) },
+        { onlyEngine: providerOf(body), signal: c.req.raw.signal },
+      );
       return c.json({
         ok: true,
         engine: res.engine,
@@ -408,7 +432,17 @@ export function buildWebApp(deps: WebDeps) {
         answerMarkdown: res.answerMarkdown,
         citations: res.citations,
         ...(res.related ? { related: res.related } : {}),
+        ...(res.sources ? { sources: res.sources } : {}),
         ...(res.complete !== undefined ? { complete: res.complete } : {}),
+        ...(res.truncated ? { truncated: true, truncatedReason: res.truncatedReason } : {}),
+        ...(res.retried ? { retried: true } : {}),
+        ...(res.cached !== undefined ? { cached: res.cached } : {}),
+        ...(res.coalesced ? { coalesced: true } : {}),
+        ...(res.upstreamCoalesced !== undefined ? { upstreamCoalesced: res.upstreamCoalesced } : {}),
+        ...(res.creditsDeducted !== undefined ? { creditsDeducted: res.creditsDeducted } : {}),
+        ...(res.threadUrl !== undefined ? { threadUrl: res.threadUrl } : {}),
+        ...(res.fetchedAt ? { fetchedAt: res.fetchedAt } : {}),
+        ...(res.quota ? { quota: res.quota } : {}),
         markdown: formatAiMarkdown(res.engine, res, res.attempts),
         attempts: res.attempts,
         ms: Date.now() - started,
@@ -701,6 +735,16 @@ export function buildWebApp(deps: WebDeps) {
         } catch (err) {
           return c.json({ error: `无效的 Base URL: ${(err as Error).message}` }, 400);
         }
+      }
+    }
+    if (Object.hasOwn(body, "aiDailyLimit")) {
+      const v = body.aiDailyLimit;
+      if (v === null || v === "" || v === 0 || v === "0") entry.aiDailyLimit = v === null || v === "" ? null : 0;
+      else if (v === undefined || v === "default") delete entry.aiDailyLimit;
+      else {
+        const n = Number(v);
+        if (!Number.isInteger(n) || n < 0 || n > 100_000) return c.json({ error: "aiDailyLimit 须为 0-100000 的整数（0 或 null 表示不限）" }, 400);
+        entry.aiDailyLimit = n;
       }
     }
     if (body.clearCooldown === true) {
