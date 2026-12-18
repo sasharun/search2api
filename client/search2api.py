@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Thin CLI client for search2api.
 
-Supports six capabilities:
+Supports seven capabilities:
   search2api.py search "question" [--provider auto|keenable|exa|jina|...]
   search2api.py fetch URL [--provider auto|keenable|tavily|jina|...]
   search2api.py serp "keyword" [--gl us] [--hl en] [--num 10] [--provider auto|serper|apify|serpapi|jina|searlo]
   search2api.py maps "coffee" [--ll @37.3382,-121.8863,13z | --location "San Jose, CA"] [--gl us] [--hl en] [--num 20] [--provider auto|searlo|serper]
   search2api.py ai "prompt" [--platform chatgpt|copilot|gemini] [--gl us] [--hl en] [--provider auto|searlo]   (15-60 s)
   search2api.py email someone@example.com [more@example.com ...] [--provider auto|searlo]   (max 25)
+  search2api.py browse URL [--format markdown|html|cleaned_html|readability|links|screenshot|pdf] [--max-chars 20000]
+                [--delay MS] [--screenshot] [--pdf] [--full-page] [--links] [--proxy-url URL] [--region us-east] [--json] [--provider auto|steel]
 
 Reads SEARCH2API_URL, SEARCH2API_TOKEN, SEARCH2API_TIMEOUT from env or ~/.config/search2api.env
 (legacy WEB_RESEARCH_HUB_* names and ~/.config/web-research-hub.env still work).
@@ -80,7 +82,7 @@ def format_email(r):
 
 
 def main(argv):
-    if len(argv) < 3 or argv[1] not in ("search", "fetch", "serp", "maps", "ai", "email"):
+    if len(argv) < 3 or argv[1] not in ("search", "fetch", "serp", "maps", "ai", "email", "browse"):
         print(__doc__, file=sys.stderr)
         return 1
     mode = argv[1]
@@ -91,6 +93,8 @@ def main(argv):
     platform = "chatgpt"
     ll = None
     location = None
+    browse = {}
+    as_json = False
     raw = argv[2:]
     args = []
     i = 0
@@ -116,6 +120,18 @@ def main(argv):
         elif raw[i] == "--location" and i + 1 < len(raw):
             location = raw[i + 1]
             i += 2
+        elif raw[i] in ("--format", "--region", "--proxy-url") and i + 1 < len(raw):
+            browse[{"--format": "format", "--region": "region", "--proxy-url": "proxyUrl"}[raw[i]]] = raw[i + 1]
+            i += 2
+        elif raw[i] in ("--max-chars", "--delay", "--timeout") and i + 1 < len(raw):
+            browse[{"--max-chars": "maxChars", "--delay": "delay", "--timeout": "timeout"}[raw[i]]] = int(raw[i + 1])
+            i += 2
+        elif raw[i] in ("--screenshot", "--pdf", "--full-page", "--links", "--use-proxy"):
+            browse[{"--screenshot": "screenshot", "--pdf": "pdf", "--full-page": "fullPage", "--links": "includeLinks", "--use-proxy": "useProxy"}[raw[i]]] = True
+            i += 1
+        elif raw[i] == "--json":
+            as_json = True
+            i += 1
         else:
             args.append(raw[i])
             i += 1
@@ -135,6 +151,32 @@ def main(argv):
             if num:
                 payload["num"] = num
             res = call_hub("/api/v1/maps", payload, timeout=None)
+        elif mode == "browse":
+            res = call_hub("/api/v1/browse", {"url": args[0], "provider": provider, **browse}, timeout=150.0)
+            if not res.get("ok"):
+                raise RuntimeError(res.get("error") or "hub returned error")
+            if as_json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+                return 0
+            head = f"{res.get('title') or ''} — {res.get('finalUrl') or res.get('url')} [HTTP {res.get('statusCode')}] via {res.get('engine')}"
+            notes = []
+            if res.get("truncated"):
+                notes.append(f"truncated to {res.get('contentChars')} of {res.get('totalChars')} chars")
+            if res.get("blocked"):
+                notes.append(f"BLOCKED: {res.get('blockedReason')}")
+            for k in ("screenshotUrl", "pdfUrl"):
+                if res.get(k):
+                    notes.append(f"{k}: {res[k]}")
+            cost = res.get("costUsd", res.get("estimatedCostUsd"))
+            if cost is not None:
+                notes.append(f"cost ≈ ${cost}")
+            print(head)
+            for n in notes:
+                print(f"# {n}")
+            if res.get("content"):
+                print()
+                print(res["content"])
+            return 0
         elif mode == "ai":
             res = call_hub("/api/v1/ai", {"query": " ".join(args), "platform": platform, "gl": gl, "hl": hl, "provider": provider}, timeout=150.0)
         else:

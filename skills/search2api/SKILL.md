@@ -1,6 +1,6 @@
 ---
 name: search2api
-description: 联网查资料的首选工具：search 搜网页、fetch 抓整页原文转 markdown、serp 查 Google 排名、maps 查 Google 地图本地商家、ai 看 ChatGPT/Copilot/Gemini 怎么回答、email 验证邮箱，统一走自建 search2api 网关（多引擎自动降级）。需要上网查信息、读网页全文、看搜索排名、找附近商家、做 AI 可见度检查或验证邮箱时使用。
+description: 联网查资料的首选工具：search 搜网页、fetch 抓整页原文转 markdown、serp 查 Google 排名、maps 查 Google 地图本地商家、ai 看 ChatGPT/Copilot/Gemini 怎么回答、email 验证邮箱、browse 用云浏览器打开 JS 页面 / 截图，统一走自建 search2api 网关（多引擎自动降级）。需要上网查信息、读网页全文、看搜索排名、找附近商家、做 AI 可见度检查、验证邮箱，或 fetch 抓不到的 JS 页面时使用。
 ---
 
 # search2api
@@ -15,6 +15,7 @@ python3 $S2A serp "关键词" --gl us --hl en --num 10
 python3 $S2A maps "coffee" --location "San Jose, CA"          # 或 --ll @37.3382,-121.8863,13z
 python3 $S2A ai "best crm for startups" --platform chatgpt     # chatgpt | copilot | gemini
 python3 $S2A email someone@example.com [more@example.com ...]  # 最多 25 个
+python3 $S2A browse "https://example.com" --max-chars 20000     # --format html|readability|links|screenshot|pdf，--delay 2000，--screenshot
 ```
 
 - `search`：返回网页链接 + 摘录。网关按后台配置的顺序自动选引擎，某家限流或失效会自动换下一家。
@@ -23,6 +24,7 @@ python3 $S2A email someone@example.com [more@example.com ...]  # 最多 25 个
 - `maps`：返回 Google Maps 商家列表（名称、地址、坐标、评分、评论数、电话、网站、营业状态）。用 `--ll` 精确定位，或 `--location` 写地点文字；都不给时默认全美范围（按 `--gl` 国家）。
 - `ai`：返回该 AI 助手给普通用户的真实回答和引用来源，用于 AI 可见度 / 品牌提及检查；每次 15-60 秒、消耗 credits（Gemini 4、ChatGPT/Copilot 8），不要拿它当通用大模型调用，也不要并发多次刷同一问题。
 - `email`：返回 valid / invalid / catch_all / unknown 及评分、一次性邮箱、角色账号等；不会发信。每个明确结论消耗 5 credits。
+- `browse`：用云浏览器（Steel）真渲染页面，返回 markdown（或 html / 正文 / 链接）、标题、状态码、最终 URL；`--format screenshot|pdf` 或 `--screenshot` 给托管文件链接。每次计费（约 $0.005 + 几秒浏览器时长），先用 `fetch`，抓不到或内容是空壳再用它。结果带 `BLOCKED` 说明拿到的是反爬验证码页，不是正文。不要加 `--use-proxy`（账户未验证会直接失败）。
 - 排查时可加 `--provider <引擎id>` 指定单路，例如 `--provider keenable`、`--provider exa`、`--provider tavily`、`--provider jina`。
 - 版本号、价格这类时效信息不要直接采信搜索摘录：能用 `npm view`、`gh api`、官方页面直接查的就去查，或用 `fetch` 打开原文核对日期。
 

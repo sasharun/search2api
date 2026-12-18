@@ -55,3 +55,39 @@ These three routes have their own engine order, per-engine toggle and timeout (`
 | Searlo | Balance | `GET /credit/balance` → `data.balance` | free | Shown in the key pool and refreshed with the other free balance endpoints. |
 
 Source: https://searlo.tech/docs/full.md (fetched 2026-12-17).
+
+## Browse: Steel cloud browser (added 2026-12-18)
+
+The `browse` route has its own order (`browseOrder`), per-engine toggle (`browseEnabled`) and timeout (`browseTimeoutSec`, default 90 s). Like maps / ai / email, a failure only cools `steel:browse`. Base URL `https://api.steel.dev`, auth header `steel-api-key` (`Authorization: Bearer` also works but adds an `X-Steel-Warning`). OpenAPI: https://api.steel.dev/sdk-openapi.json.
+
+| Endpoint | search2api use | Body | Response | Billing |
+| --- | --- | --- | --- | --- |
+| `POST /v1/scrape` | `format` markdown / html / cleaned_html / readability / links | `url`, `format[]` (`html` default, `readability`, `cleaned_html`, `markdown`), `screenshot`, `pdf`, `delay` (ms), `useProxy`, `region`, `projectId` (org keys only) | `content{…}`, `metadata{statusCode, title, description, language, urlSource, canonical, og*, jsonLd, timestamp…}`, `links[{url,text}]`, `screenshot{url}`, `pdf{url}` | $5 per 1,000 calls **plus** the browser time of its short session (≤ 45 s) |
+| `POST /v1/screenshot` | `format=screenshot` | `url`, `fullPage`, `delay`, `useProxy`, `region` | `{url}` hosted PNG on images.steel.dev | browser time only |
+| `POST /v1/pdf` | `format=pdf` | `url`, `delay`, `useProxy`, `region` | `{url}` hosted PDF | browser time only |
+| `POST /v1/sessions` + CDP + `POST /v1/sessions/{id}/release` | `proxyUrl` (own proxy) | `proxyUrl` (http/https/socks5), `timeout` ms, `blockAds`, `optimizeBandwidth{blockImages, blockMedia, blockUrlPatterns}`, `region` | `id`, `websocketUrl` (wss://connect.steel.dev, carries its own token) | browser time billed per second until release; `GET /v1/sessions/{id}/cost` gives the exact USD cost |
+| `GET /v1/sessions?limit=1` | key check in the dashboard | – | session list | free |
+
+Steel returns hosted file URLs for screenshots and PDFs, so search2api returns URLs, never base64. Only the session mode (own `proxyUrl`) has no hosted URL; it returns a PNG as `screenshotBase64` when the caller sets `base64: true`, and a warning otherwise.
+
+**Plans and limits** (https://steel.dev/docs/platform/pricing, /limits, /reference/errors, read 2026-12-18; plus the user's own field notes of the same day):
+
+- Launch (free): one-time $30 credits, valid 90 days, no card. Browser hours $0.10 (billed per second, rounded up per session), proxy bandwidth $10/GB, CAPTCHA $3 per 1,000, `/scrape` $5 per 1,000 calls. Scale: $250/month with $100 credits, $0.08/h.
+- Launch allows 10 concurrent sessions and sessions up to 15 minutes; a quick action also holds a session. In the user's test only 9 of 10 parallel sessions started, so search2api caps itself at **8 in flight per key** (engine extra `maxConcurrent`); extra calls queue.
+- `/scrape`, `/screenshot` and `/pdf` each allow 20 requests per minute per client IP (`x-ratelimit-limit/remaining/reset` headers).
+- Steel proxies (`useProxy`), CAPTCHA solving (`solveCaptcha`) and the Stealth browser need a verified account (one-time $10 paid deposit). Without it Steel answers **403 `deposit_required`** (`stealth_browser_locked` for Stealth). search2api never sends `useProxy` or `solveCaptcha` unless the caller asks, and maps these codes, `invalid_request` and other 400/422 errors to a request error: not retried on another key, no key or route cooldown, REST code `INVALID_INPUT` with Steel's code in `steelCode`. Your own `proxyUrl` is free on every plan.
+- Errors carry `code`, `message`, `retryable`, `retryAfterSeconds`. Mapping: 401 `invalid_api_key` / 402 `insufficient_funds` / 402 `budget_exceeded` / 403 `account_suspended` → rotate to the next key, key cooled 30 min; 429 `rate_limited` → key cooled for `retryAfterSeconds`; 429 `concurrency_limit_reached` (no retry hint) → 15 s; 5xx (`503` no capacity, `502` file store, `504` browser not ready) → engine failure, route cooled after repeated failures like other engines.
+- No balance or usage API exists (the Wallet page on app.steel.dev is the only place), so the dashboard balance shows n/a after a free key check. Quick actions do not appear in `GET /v1/sessions` and report no cost, so `estimatedCostUsd` is a local estimate at Launch rates; session mode reports Steel's exact `costUsd`.
+- Sessions: search2api always releases a session in `finally` (an unreleased session keeps billing and holds a concurrency slot until its timeout), unroutes with `page.unrouteAll({behavior:'ignoreErrors'})` before closing to avoid `TargetClosedError`, and blocks images / fonts / media (session `optimizeBandwidth` plus a Playwright route) unless a screenshot is wanted. Playwright is `playwright-core` (no bundled browser) connecting with `chromium.connectOverCDP(session.websocketUrl)`.
+
+**Real calls from the Hark sandbox on 2026-12-18** (5 quick-action calls, no `useProxy`):
+
+| Call | Result | Latency | Notes |
+| --- | --- | --- | --- |
+| `/v1/scrape` example.com, markdown | 200, 957 chars, title "Example Domain", 1 link | 1.6 s | no cost headers; est. ≈ $0.00505 |
+| `/v1/scrape` g2.com/products/searlo/reviews, markdown + screenshot | 200 (`metadata.statusCode` 200) but the body is the DataDome captcha iframe, 0 links | 1.8 s | flagged `blocked: "DataDome captcha"`; screenshot URL returned |
+| `/v1/screenshot` example.com | 200, hosted PNG (123 KB) | 0.75 s | browser time only (≈ $0.00003) |
+| `/v1/scrape` with `region: "us-west"` | 400 `Invalid region: us-west. Valid regions are us-east.` | 0.3 s | at that moment only us-east had capacity |
+| `/v1/scrape` example.com, readability + html + cleaned_html | 200 | 4.2 s | `content.readability` came back as a **string spread into a char-indexed object** (`{"0":"<","1":"b",…}`); search2api joins it back and strips tags |
+
+Fixtures (with screenshot URLs and DataDome tokens redacted) are in `test/fixtures/steel/`.
