@@ -10,13 +10,13 @@ importers:
     dependencies:
       '@hono/node-server':
         specifier: ^2.1.1
-        version: 2.1.12(hono@4.13.27)
+        version: 2.1.12(hono@5.0.3)
       '@modelcontextprotocol/sdk':
         specifier: ^1.17.0
         version: 1.32.2(zod@4.6.7)
       hono:
-        specifier: ^4.9.0
-        version: 4.13.27
+        specifier: ^5.0.3
+        version: 5.0.3
       playwright-core:
         specifier: ^1.66.1
         version: 1.66.1
@@ -509,6 +509,10 @@ packages:
     resolution: {integrity: sha512-5C6wX4P3eIpQpE7bLNu5ED904q9OrKPP4DkXBlu/PAW20332ttTi/bbZF9j5PC60g7jkSxe6BOzkB6XLciq2mQ==}
     engines: {node: '>=16.9.0'}
 
+  hono@5.0.3:
+    resolution: {integrity: sha512-2xMH6gh8+aX9cAOtx+IflNZIwEHP5tvs7ENACWW07kyAIAdSqKl3XkfcTvZLfIgmAuPvhOSVcCW6toMOMpHANw==}
+    engines: {node: '>=22.12.0'}
+
   http-errors@2.0.1:
     resolution: {integrity: sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ==}
     engines: {node: '>= 0.8'}
@@ -803,6 +807,10 @@ snapshots:
   '@hono/node-server@2.1.12(hono@4.13.27)':
     dependencies:
       hono: 4.13.27
+
+  '@hono/node-server@2.1.12(hono@5.0.3)':
+    dependencies:
+      hono: 5.0.3
 
   '@modelcontextprotocol/sdk@1.32.2(zod@4.6.7)':
     dependencies:
@@ -1108,6 +1116,8 @@ snapshots:
       function-bind: 1.1.2
 
   hono@4.13.27: {}
+
+  hono@5.0.3: {}
 
   http-errors@2.0.1:
     dependencies:
