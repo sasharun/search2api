@@ -457,6 +457,8 @@ export function buildWebApp(deps: WebDeps) {
         ...(res.threadUrl !== undefined ? { threadUrl: res.threadUrl } : {}),
         ...(res.fetchedAt ? { fetchedAt: res.fetchedAt } : {}),
         ...(res.quota ? { quota: res.quota } : {}),
+        ...(res.headings ? { headings: res.headings } : {}),
+        ...(res.costUsd !== undefined ? { costUsd: res.costUsd } : {}),
         markdown: formatAiMarkdown(res.engine, res, res.attempts),
         attempts: res.attempts,
         ms: Date.now() - started,

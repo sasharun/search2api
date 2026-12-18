@@ -200,7 +200,7 @@ export function buildMcpServer(deps: McpDeps): McpServer {
       title: "AI Assistant Answer",
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: true },
       description:
-        "Ask a public AI assistant (ChatGPT, Microsoft Copilot or Google Gemini) a prompt and get the answer it shows its own users, with the sources it cited. Use it for AI-visibility / brand-mention tracking or to compare what each assistant says; it is not a general LLM call. Answers are generated live, take 15-60 seconds (Gemini sometimes ~120 s), vary between runs and cost provider credits (Searlo: Gemini 4, ChatGPT/Copilot 8; accounts that never bought credits get 20 Searlo AI answers per UTC day). A timed-out answer may still be billed and is never retried automatically. Platforms can be switched off in the dashboard; a disabled or unknown platform returns an error listing the valid ones.",
+        "Ask a public AI assistant (ChatGPT, Microsoft Copilot or Google Gemini) a prompt and get the answer it shows its own users, with the sources it cited. Use it for AI-visibility / brand-mention tracking or to compare what each assistant says; it is not a general LLM call. Answers are generated live, take 15-60 seconds (Gemini sometimes ~120 s), vary between runs and cost provider credits (Searlo: Gemini 4, ChatGPT/Copilot 8; accounts that never bought credits get 20 Searlo AI answers per UTC day). ChatGPT falls back to Steel, which drives logged-out chatgpt.com in a cloud browser (~26 s, about $0.001 of browser time, no daily cap). A timed-out answer may still be billed and is never retried automatically. Platforms can be switched off in the dashboard; a disabled or unknown platform returns an error listing the valid ones.",
       inputSchema: {
         query: z.string().min(1).max(500).describe("The prompt, as a user would type it"),
         platform: z.string().optional().describe("chatgpt (default), copilot or gemini"),
@@ -228,6 +228,7 @@ export function buildMcpServer(deps: McpDeps): McpServer {
           ...(r.cached !== undefined ? { cached: r.cached } : {}),
           ...(r.creditsDeducted !== undefined ? { creditsDeducted: r.creditsDeducted } : {}),
           ...(r.quota ? { quota: r.quota } : {}),
+          ...(r.costUsd !== undefined ? { costUsd: r.costUsd } : {}),
         },
         content: [{ type: "text", text: [...head, r.answerMarkdown, cites ? `Sources:\n${cites}` : "No sources cited."].join("\n\n") }],
       };

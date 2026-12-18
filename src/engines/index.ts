@@ -78,7 +78,7 @@ export const SERP_ORDER = [
 
 /** Maps / AI answer / email verification route orders (Searlo first; Serper maps costs 3 credits). */
 export const MAPS_ORDER = ["searlo", "serper"];
-export const AI_ORDER = ["searlo"];
+export const AI_ORDER = ["searlo", "steel"];
 export const EMAIL_ORDER = ["searlo"];
 /** Browse (rendered page via a cloud browser). */
 export const BROWSE_ORDER = ["steel"];
@@ -142,6 +142,6 @@ export const DEFAULT_SERP_ENABLED: Record<string, boolean> = {
 };
 
 export const DEFAULT_MAPS_ENABLED: Record<string, boolean> = { searlo: true, serper: true };
-export const DEFAULT_AI_ENABLED: Record<string, boolean> = { searlo: true };
+export const DEFAULT_AI_ENABLED: Record<string, boolean> = { searlo: true, steel: true };
 export const DEFAULT_EMAIL_ENABLED: Record<string, boolean> = { searlo: true };
 export const DEFAULT_BROWSE_ENABLED: Record<string, boolean> = { steel: true };

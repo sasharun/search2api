@@ -204,6 +204,10 @@ export interface AiOutcome {
   fetchedAt?: string;
   /** Local AI quota of the key used, after this call. */
   quota?: AiKeyQuota;
+  /** Section headings of the answer (browser-driven engines). */
+  headings?: string[];
+  /** Provider-reported cost in USD (Steel: exact session cost). */
+  costUsd?: number;
 }
 
 export interface EmailInput {

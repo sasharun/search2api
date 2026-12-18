@@ -91,3 +91,26 @@ Steel returns hosted file URLs for screenshots and PDFs, so search2api returns U
 | `/v1/scrape` example.com, readability + html + cleaned_html | 200 | 4.2 s | `content.readability` came back as a **string spread into a char-indexed object** (`{"0":"<","1":"b",…}`); search2api joins it back and strips tags |
 
 Fixtures (with screenshot URLs and DataDome tokens redacted) are in `test/fixtures/steel/`.
+
+### AI answers: ChatGPT through Steel (added 2026-12-18)
+
+Steel serves the AI route's `chatgpt` platform, after Searlo in the default `aiOrder` (`["searlo","steel"]`, both enabled). When Searlo's local 20-a-day quota is used up, its `QuotaExhaustedError` falls through to Steel without cooling anything. Copilot and Gemini stay Searlo-only.
+
+How it answers (the user's proven recipe, implemented in `src/engines/steel-chatgpt.ts`):
+
+1. `POST /v1/sessions` with no proxy (`proxyUrl`, `useProxy`, `solveCaptcha` never sent; a key's browser proxy is ignored here), `blockAds`, `optimizeBandwidth{blockImages, blockMedia}`, `timeout` 180 s so a stuck session bills at most 3 minutes.
+2. `chromium.connectOverCDP(session.websocketUrl)` with playwright-core; a page route aborts images, fonts, media and the Google sign-in script (`accounts.google.com/gsi`).
+3. Open https://chatgpt.com/ logged out, wait for `#prompt-textarea, [contenteditable="true"], textarea`, wait 0.8 s (typing earlier loses characters), click, `keyboard.insertText(prompt)` in one go, press Enter.
+4. If after 3 s there is still no answer and the page still says "Where should we begin?", send once more (retype only when the box is empty).
+5. Poll every second: the last `[data-assistant-markdown-root]` (logged-out pages have no `data-message-author-role`, and the copy-button test id is unreliable). Done when its text is over 200 characters and unchanged for 3 polls in a row; overall cap 120 s. Still growing at the cap → returned with `complete:false, truncated:true`; no text at all → error.
+6. Extract text, markdown-ish text, headings and links inside the answer (hrefs kept as-is, `utm_source=chatgpt.com` included; chatgpt.com / openai.com links dropped).
+7. `finally`: `page.unrouteAll({behavior:'ignoreErrors'})` (avoids TargetClosedError), close the CDP connection, `POST /v1/sessions/{id}/release`; then `GET /v1/sessions/{id}/cost` (retried once after 1.5 s) for `costUsd`.
+
+The user measured a median of ~26 s and ~¥0.006 per answer. Two real runs from the Hark sandbox on 2026-12-18 (no proxy, us-east):
+
+| Prompt | Time | Session cost | Result |
+| --- | --- | --- | --- |
+| "What are the best CRM tools for startups in 2026? Cite sources." | 29 s browser time | $0.000806 | complete; 10+ headings; 10 cited domains (hubspot, attio, pipedrive, close, zoho, salesforce, slack, techradar, zapier, nerdyjoe), `utm_source=chatgpt.com` kept |
+| "What is search2api and is Searlo a good SERP API? Answer briefly." | 13.7 s end to end (13 s browser) | $0.000361 | complete, 1,302 chars, 3 headings; **0 citations**: the answer showed a source pill ("Glama+1") that is not an `<a href>` in the logged-out DOM, so its text stays in the answer and no URL is extracted |
+
+Both sessions were released (`releaseReason: user_requested`).

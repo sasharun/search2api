@@ -173,6 +173,8 @@ export interface SteelSessionOptions {
   blockHeavy?: boolean;
   /** Extra URL patterns Steel blocks (optimizeBandwidth.blockUrlPatterns). */
   blockUrlPatterns?: string[];
+  /** Requests whose URL contains one of these are aborted in the page (e.g. Google sign-in script). */
+  blockUrlSubstrings?: string[];
 }
 
 export interface SteelSessionResult<T> {
@@ -240,10 +242,14 @@ export async function runSteelSession<T>(
       : await (await loadPlaywright()).chromium.connectOverCDP(wsUrl, { timeout: connectTimeout });
     const context = browser.contexts()[0] ?? (await browser.newContext());
     page = context.pages()[0] ?? (await context.newPage());
-    if (blockHeavy) {
-      await page.route("**/*", (route: any) =>
-        BLOCKED_TYPES.has(route.request().resourceType()) ? route.abort() : route.continue(),
-      );
+    const blockUrls = opts.blockUrlSubstrings ?? [];
+    if (blockHeavy || blockUrls.length) {
+      await page.route("**/*", (route: any) => {
+        const req = route.request();
+        const url = String(req.url());
+        const drop = (blockHeavy && BLOCKED_TYPES.has(req.resourceType())) || blockUrls.some((s) => url.includes(s));
+        return drop ? route.abort() : route.continue();
+      });
     }
     const value = await fn(page);
     return { value, sessionId };
@@ -277,7 +283,15 @@ export async function releaseSteelSession(slot: ResolvedKeySlot, sessionId: stri
 }
 
 /** Exact session cost in USD (GET /v1/sessions/{id}/cost); undefined when not available yet. */
-export async function steelSessionCost(slot: ResolvedKeySlot, sessionId: string): Promise<{ costUsd?: number; browserSeconds?: number }> {
+export async function steelSessionCost(slot: ResolvedKeySlot, sessionId: string, retryDelayMs = 1500): Promise<{ costUsd?: number; browserSeconds?: number }> {
+  // Right after release the cost is not always final yet: one short retry.
+  const first = await readSessionCost(slot, sessionId);
+  if (first.costUsd !== undefined || retryDelayMs <= 0) return first;
+  await new Promise((r) => setTimeout(r, retryDelayMs));
+  return readSessionCost(slot, sessionId);
+}
+
+async function readSessionCost(slot: ResolvedKeySlot, sessionId: string): Promise<{ costUsd?: number; browserSeconds?: number }> {
   try {
     const { data } = await steelRequest<any>(slot, "GET", `/v1/sessions/${encodeURIComponent(sessionId)}/cost`, undefined, { timeoutMs: 8_000 });
     const cost = typeof data?.totalCost === "number" ? data.totalCost : undefined;

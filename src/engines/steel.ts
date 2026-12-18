@@ -1,5 +1,6 @@
 import type { BrowseFormat, BrowseInput, BrowseLink, BrowseOutcome, EngineAdapter, EngineContext, KeyBalance, KeyEntry } from "../types.js";
 import { HttpError, NeedsKeyError, resolveActiveEntries, runWithKeyEntries, type ResolvedKeySlot } from "./base.js";
+import { steelChatgptAnswer } from "./steel-chatgpt.js";
 import {
   browserProxyFor,
   estimateBrowserCost,
@@ -353,7 +354,7 @@ export const STEEL: EngineAdapter = {
     homepage: "https://steel.dev",
     signupUrl: STEEL_SIGNUP,
     keyless: "no",
-    capabilities: ["browse"],
+    capabilities: ["browse", "ai"],
     monthlyFree: 0,
     quotaEndpoint: false,
     extraFields: [
@@ -362,9 +363,11 @@ export const STEEL: EngineAdapter = {
       { key: "maxConcurrent", label: "每 Key 并发上限 (可选，默认 8；免费版 10 个会话)" },
     ],
     notes:
-      "云浏览器取页（JS 渲染）：/v1/scrape 出 markdown/html/readability/links + 元数据，/v1/screenshot、/v1/pdf 返回托管文件 URL。免费 Launch 一次性 $30：浏览器 $0.10/小时（按秒），/scrape 另收 $5/千次；并发 10（本服务限 8）；每 IP 每分钟 20 次 quick action。useProxy / 验证码 / Stealth 需一次性充值 $10，否则 deposit_required；自带 proxyUrl 免费（走完整会话）。无余额 API。",
+      "AI 答案 chatgpt：在 Steel 会话里驱动未登录的 chatgpt.com（不走代理，中位约 26 秒、约 ¥0.006/次，无每日上限，作为 Searlo 每日 20 次用完后的兜底）。云浏览器取页（JS 渲染）：/v1/scrape 出 markdown/html/readability/links + 元数据，/v1/screenshot、/v1/pdf 返回托管文件 URL。免费 Launch 一次性 $30：浏览器 $0.10/小时（按秒），/scrape 另收 $5/千次；并发 10（本服务限 8）；每 IP 每分钟 20 次 quick action。useProxy / 验证码 / Stealth 需一次性充值 $10，否则 deposit_required；自带 proxyUrl 免费（走完整会话）。无余额 API。",
     defaultEnabled: true,
+    aiPlatforms: ["chatgpt"],
   },
   browse,
+  aiAnswer: steelChatgptAnswer,
   checkKeyBalance,
 };
