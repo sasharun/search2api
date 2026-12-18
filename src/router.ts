@@ -3,17 +3,19 @@ import type { EngineConfig, PolyConfig } from './config.js';
 import type { UsageStore } from './usage.js';
 import { quotaStatus, remainingPct, requestCost } from './quota.js';
 import { fetchRemoteQuotaCached, recordRemoteConsumption } from './status.js';
-import { HttpError, KeyPoolExhaustedError, parseRetryAfterMs, TargetFetchError } from './engines/base.js';
+import { HttpError, KeyPoolExhaustedError, parseRetryAfterMs, QuotaExhaustedError, TargetFetchError } from './engines/base.js';
 import { hasTimeFilter, normalizeSearchTime, describeSearchTime } from './search-time.js';
 import { abortable } from './abort.js';
 
-export type RouterErrorCode = 'INVALID_INPUT' | 'UNKNOWN_PROVIDER' | 'NO_AVAILABLE_ENGINE' | 'TIMEOUT' | 'UPSTREAM_FAILURE';
+export type RouterErrorCode = 'INVALID_INPUT' | 'UNKNOWN_PROVIDER' | 'NO_AVAILABLE_ENGINE' | 'TIMEOUT' | 'UPSTREAM_FAILURE' | 'QUOTA_EXHAUSTED';
 
 export class RouterError extends Error {
   constructor(
     message: string,
     public readonly attempts: Attempt[],
     public readonly code: RouterErrorCode = 'UPSTREAM_FAILURE',
+    /** Machine-readable extras for API callers, e.g. { maybeCharged: true } or { quotaExhausted: true, resetAt }. */
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = 'RouterError';
@@ -79,7 +81,7 @@ export function timeoutSecFor(cfg: PolyConfig, kind: Capability): number {
     case 'fetch': return s.fetchTimeoutSec ?? 45;
     case 'serp': return s.serpTimeoutSec ?? 90;
     case 'maps': return s.mapsTimeoutSec ?? 30;
-    case 'ai': return s.aiTimeoutSec ?? 120;
+    case 'ai': return s.aiTimeoutSec ?? 200;
     case 'email': return s.emailTimeoutSec ?? 60;
   }
 }
@@ -116,7 +118,7 @@ export class SearchRouter {
     // Legacy routes share one health record per engine; maps/ai/email get their own
     // (AI per platform), so a slow ChatGPT answer never cools the engine's maps route.
     const id = c.healthKey;
-    const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl]), c.ctx.extra]);
+    const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl, k.aiDailyLimit]), c.ctx.extra]);
     let state = this.health.get(id);
     if (!state || state.identity !== identity) { state = { identity, failures: 0, until: 0, reserved: 0 }; this.health.set(id, state); }
     return state;
@@ -134,6 +136,9 @@ export class SearchRouter {
     // URL-specific target extraction failures should not penalize the whole engine.
     if (err instanceof TargetFetchError) return;
     const state = this.state(c); state.failures++;
+    // A local quota that is used up is checked again on every request (no upstream call), so the
+    // caller keeps getting the precise reason and resetAt instead of a generic "cooling" error.
+    if (err instanceof QuotaExhaustedError) { state.failures = 0; return; }
     if (err instanceof KeyPoolExhaustedError) {
       if (err.retryAt && err.retryAt > this.now()) {
         state.until = err.retryAt;
@@ -151,7 +156,7 @@ export class SearchRouter {
     state.until = this.now() + delay;
   }
 
-  private async chain(kind: Capability, signal: AbortSignal, opts: RouterOptions, searchInput?: SearchInput, aiPlatform?: string): Promise<{ candidates: Candidate[]; earliestRetryAt?: number }> {
+  private async chain(kind: Capability, signal: AbortSignal, opts: RouterOptions, searchInput?: SearchInput, aiPlatform?: string, serpInput?: SerpInput): Promise<{ candidates: Candidate[]; earliestRetryAt?: number; skipped: Attempt[] }> {
     signal.throwIfAborted();
     const cfg = this.opts.getConfig();
     const byId = new Map(this.opts.adapters.map(a => [a.meta.id, a]));
@@ -162,6 +167,7 @@ export class SearchRouter {
     }
     const order = onlyEngine ? [onlyEngine] : routeOrder(cfg, kind, aiPlatform);
     const entries: Candidate[] = [];
+    const skipped: Attempt[] = [];
     let earliestRetryAt: number | undefined;
 
     for (const id of new Set(order)) {
@@ -179,6 +185,10 @@ export class SearchRouter {
       const healthKey = kind === 'search' || kind === 'fetch' || kind === 'serp' ? id : kind === 'ai' ? `${id}:ai:${aiPlatform ?? ''}` : `${id}:${kind}`;
       const c: Candidate = { adapter, ctx: { apiKey: e.apiKey, keys, extra: e.extra, signal }, healthKey };
       if (searchInput && hasTimeFilter(searchInput) && !adapter.supportsSearchTime?.(searchInput, c.ctx)) continue;
+      // SERP requests an engine cannot honour (e.g. a city-level location on a country-only engine) skip it
+      // without a call or a charge; the skip is listed in attempts.
+      const ineligible = serpInput && !onlyEngine ? adapter.serpIneligible?.(serpInput) : null;
+      if (ineligible) { skipped.push({ engine: id, ok: false, ms: 0, error: ineligible }); continue; }
       const until = this.state(c).until;
       if (!onlyEngine && until > this.now()) {
         if (!earliestRetryAt || until < earliestRetryAt) earliestRetryAt = until;
@@ -196,7 +206,7 @@ export class SearchRouter {
           ...ordered.filter(c => c.adapter.meta.id !== prefer),
         ];
       }
-      return { candidates: ordered, earliestRetryAt };
+      return { candidates: ordered, earliestRetryAt, skipped };
     }
 
     const rated = await abortable(Promise.all(entries.map(async c => {
@@ -217,7 +227,7 @@ export class SearchRouter {
       return [...group.slice(start), ...group.slice(0, start)];
     }).map(r => r.c);
     if (prefer) ordered = [...ordered.filter(c => c.adapter.meta.id === prefer), ...ordered.filter(c => c.adapter.meta.id !== prefer)];
-    return { candidates: ordered, earliestRetryAt };
+    return { candidates: ordered, earliestRetryAt, skipped };
   }
 
   private recordUsage(c: Candidate, kind: Capability, input: AnyInput, error?: string): void {
@@ -302,7 +312,7 @@ export class SearchRouter {
       kind === 'search'
         ? [(input as SearchInput).query, hasTimeFilter(input as SearchInput) ? `[${describeSearchTime(input as SearchInput)}]` : ''].filter(Boolean).join(' ')
         : kind === 'serp'
-          ? `${(input as SerpInput).query} [${(input as SerpInput).gl || 'us'}/${(input as SerpInput).hl || 'en'}]`
+          ? `${(input as SerpInput).query} [${(input as SerpInput).gl || 'us'}/${(input as SerpInput).hl || 'en'}${(input as SerpInput).location ? ` @ ${(input as SerpInput).location}` : ''}${(input as SerpInput).tbs ? ` ${(input as SerpInput).tbs}` : ''}]`
           : kind === 'maps'
             ? [(input as MapsInput).query, (input as MapsInput).location ? `@ ${(input as MapsInput).location}` : '', (input as MapsInput).ll ?? ''].filter(Boolean).join(' ')
             : kind === 'ai'
@@ -312,7 +322,11 @@ export class SearchRouter {
                 : (input as FetchInput).url;
     const aiPlatform = kind === 'ai' ? (input as AiInput).platform : undefined;
     try {
-      const { candidates, earliestRetryAt } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined, aiPlatform);
+      const { candidates, earliestRetryAt, skipped } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined, aiPlatform, kind === 'serp' ? input as SerpInput : undefined);
+      attempts.push(...skipped);
+      let failedCount = 0;
+      let quotaFailures = 0;
+      let details: Record<string, unknown> | undefined;
       if (!candidates.length) {
         const retryHint = earliestRetryAt ? `（所有候选引擎冷却中，最早 ${Math.max(1, Math.ceil((earliestRetryAt - this.now()) / 1000))}s 后恢复）` : '';
         const label = KIND_LABEL[kind] + (aiPlatform ? ` (${aiPlatform})` : '');
@@ -341,11 +355,22 @@ export class SearchRouter {
           if (signal.aborted) {
             const reasonMsg = timedOut ? `超时 (${timeoutSec}s)` : '请求已取消';
             attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error: reasonMsg });
-            throw new RouterError(reasonMsg, attempts, 'TIMEOUT');
+            // A long AI answer keeps running (and is billed) upstream after we give up on it.
+            const extra = kind === 'ai' ? { maybeCharged: true, ...((err as any)?.details ?? {}) } : (err as any)?.noFailover ? (err as any).details : undefined;
+            throw new RouterError(reasonMsg, attempts, 'TIMEOUT', extra);
           }
           const error = err instanceof Error ? err.message : String(err);
+          if ((err as any)?.noFailover === true) {
+            // Possibly accepted and billed upstream (client-side timeout): no retry, no failover.
+            this.recordUsage(c, kind, input, error);
+            attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error });
+            throw new RouterError(error, attempts, 'TIMEOUT', (err as any).details);
+          }
           this.failure(c, err); this.recordUsage(c, kind, input, error);
           attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error });
+          failedCount++;
+          if (err instanceof QuotaExhaustedError) quotaFailures++;
+          if ((err as any)?.details && typeof (err as any).details === 'object') details = { ...(details ?? {}), ...(err as any).details };
           continue;
         } finally {
           if (reservation) reservation.reserved -= cost;
@@ -371,10 +396,13 @@ export class SearchRouter {
         return { value: emptyFallback.value, engine: emptyFallback.engine, attempts };
       }
       const label = KIND_LABEL[kind];
-      const message = attempts.length === candidates.length
-        ? `全部 ${attempts.length} 个 ${label} 引擎均失败。`
+      if (quotaFailures > 0 && quotaFailures === failedCount && failedCount === candidates.length) {
+        throw new RouterError(`${label}${aiPlatform ? ` (${aiPlatform})` : ''} 额度已用完：${attempts.filter(a => !a.ok).map(a => a.error).join('；')}`, attempts, 'QUOTA_EXHAUSTED', details);
+      }
+      const message = failedCount === candidates.length
+        ? `全部 ${failedCount} 个 ${label} 引擎均失败。`
         : '可用免费额度已耗尽。';
-      throw new RouterError(message, attempts, 'UPSTREAM_FAILURE');
+      throw new RouterError(message, attempts, 'UPSTREAM_FAILURE', details);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.opts.history?.record({ kind, input: rawInput, engine: null, ok: false, ms: Date.now() - start, attempts, error: message });
@@ -434,7 +462,13 @@ export class SearchRouter {
     const p = known.find(k => k.id === platform);
     if (!p) throw new RouterError(`不支持的 AI 平台: ${platform}（可选: ${known.map(k => k.id).join(', ')}）`, [], 'INVALID_INPUT');
     if (!p.enabled) throw new RouterError(`AI 平台 ${platform} 已在配置中关闭`, [], 'NO_AVAILABLE_ENGINE');
-    const clean: AiInput = { query, platform, ...(input.gl ? { gl: input.gl.toLowerCase() } : {}), ...(input.hl ? { hl: input.hl.toLowerCase() } : {}) };
+    const clean: AiInput = {
+      query, platform,
+      ...(input.gl ? { gl: input.gl.toLowerCase() } : {}),
+      ...(input.hl ? { hl: input.hl.toLowerCase() } : {}),
+      ...(input.fresh === true ? { fresh: true } : {}),
+      ...(input.retryIncomplete === true ? { retryIncomplete: true } : {}),
+    };
     const { value, engine, attempts, coalesced } = await this.executeShared('ai', clean, opts);
     return { ...(value as AiOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
   }
@@ -496,7 +530,13 @@ export class SearchRouter {
   async serp(input: SerpInput, opts: RouterOptions = {}): Promise<SerpResponse> {
     const query = (input.query || '').trim();
     if (!query) throw new RouterError('query 不能为空', [], 'INVALID_INPUT');
-    const { value, engine, attempts, coalesced } = await this.executeShared('serp', { ...input, query }, opts);
+    const clean: SerpInput = { ...input, query };
+    for (const k of ['tbs', 'location'] as const) {
+      const v = typeof clean[k] === 'string' ? clean[k]!.trim() : '';
+      if (v) clean[k] = v; else delete clean[k];
+    }
+    if (clean.rich !== true) { delete clean.rich; delete clean.aiOverview; }
+    const { value, engine, attempts, coalesced } = await this.executeShared('serp', clean, opts);
     return { ...(value as SerpOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
   }
 }

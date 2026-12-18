@@ -34,7 +34,7 @@ export interface Settings {
   searchTimeoutSec?: number;
   fetchTimeoutSec?: number;
   serpTimeoutSec?: number;
-  /** Maps / AI answer / email verification total timeouts in seconds (5..300). AI answers take ~15-60s. */
+  /** Maps / AI answer / email verification total timeouts in seconds (5..300). AI answers take ~15-120s (default 200). */
   mapsTimeoutSec?: number;
   aiTimeoutSec?: number;
   emailTimeoutSec?: number;
@@ -114,6 +114,9 @@ export function syncEngineKeys(engine: EngineConfig): EngineConfig {
         proxyUrl: typeof raw.proxyUrl === "string" && raw.proxyUrl.trim() ? raw.proxyUrl.trim() : undefined,
         baseUrl: typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? raw.baseUrl.trim() : undefined,
         balance: raw.balance && typeof raw.balance === "object" ? raw.balance : undefined,
+        ...(raw.aiDailyLimit === null || (typeof raw.aiDailyLimit === "number" && Number.isInteger(raw.aiDailyLimit) && raw.aiDailyLimit >= 0)
+          ? { aiDailyLimit: raw.aiDailyLimit }
+          : {}),
       });
     }
   } else if (engine.apiKey) {
@@ -283,7 +286,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
       fetchTimeoutSec: clampSec(s.fetchTimeoutSec, Math.round(legacyTimeoutMs / 1000)),
       serpTimeoutSec: clampSec(s.serpTimeoutSec, 90),
       mapsTimeoutSec: clampSec(s.mapsTimeoutSec, 30),
-      aiTimeoutSec: clampSec(s.aiTimeoutSec, 120),
+      aiTimeoutSec: clampSec(s.aiTimeoutSec, 200),
       emailTimeoutSec: clampSec(s.emailTimeoutSec, 60),
       aiPlatforms: Object.fromEntries(
         Object.entries(s.aiPlatforms && typeof s.aiPlatforms === "object" && !Array.isArray(s.aiPlatforms) ? s.aiPlatforms : {}).filter(

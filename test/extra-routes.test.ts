@@ -181,7 +181,7 @@ test("config: new orders/toggles/timeouts normalize with defaults and keep custo
   };
   const fresh = normalizeConfig(null, d);
   assert.deepEqual(fresh.mapsOrder, ["searlo", "serper"]);
-  assert.equal(fresh.settings.aiTimeoutSec, 120);
+  assert.equal(fresh.settings.aiTimeoutSec, 200);
   assert.equal(fresh.settings.mapsTimeoutSec, 30);
   assert.equal(fresh.engines.find((e) => e.id === "searlo")!.aiEnabled, true);
   assert.equal(fresh.engines.find((e) => e.id === "serper")!.aiEnabled, false);

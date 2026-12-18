@@ -26,6 +26,9 @@ async function fetchSerperPage(input: SerpInput, page: number, ctx: EngineContex
             hl: input.hl || "en",
             num: 10,
             ...(page > 1 ? { page } : {}),
+            // Serper takes tbs and city-level location natively (Serper-compatible input passes through).
+            ...(input.tbs ? { tbs: input.tbs } : {}),
+            ...(input.location ? { location: input.location } : {}),
           }),
         },
         { signal: ctx.signal, timeoutMs: 15_000, proxyUrl: slot.proxyUrl },

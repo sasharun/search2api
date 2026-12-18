@@ -27,9 +27,38 @@ export class KeyPoolExhaustedError extends Error {
     message: string,
     public readonly status?: number,
     public readonly retryAt?: number,
+    /** Extra machine-readable fields surfaced in router errors (e.g. quotaExhausted, resetAt). */
+    public readonly details?: Record<string, unknown>,
   ) {
     super(message);
     this.name = "KeyPoolExhaustedError";
+  }
+}
+
+/**
+ * A provider's local quota is used up (e.g. Searlo's 20 AI answers per UTC day). Nothing was sent
+ * upstream; the router falls through to the next engine but does not cool this one, so the next
+ * request gets the same precise error (with resetAt) instead of a generic "cooling" message.
+ */
+export class QuotaExhaustedError extends KeyPoolExhaustedError {
+  constructor(message: string, retryAt: number, details?: Record<string, unknown>) {
+    super(message, 429, retryAt, { quotaExhausted: true, resetAt: new Date(retryAt).toISOString(), ...details });
+    this.name = "QuotaExhaustedError";
+  }
+}
+
+/**
+ * The request may already have been accepted and billed upstream (client-side timeout / cancel on a
+ * long-running paid call): the router must not retry it or fail over to another engine.
+ */
+export class NoFailoverError extends Error {
+  readonly noFailover = true;
+  constructor(
+    message: string,
+    public readonly details: Record<string, unknown> = {},
+  ) {
+    super(message);
+    this.name = "NoFailoverError";
   }
 }
 
@@ -39,6 +68,7 @@ export class HttpError extends Error {
     public readonly body: string,
     public readonly url: string,
     public readonly retryAfter?: string | null,
+    public readonly headers?: Headers,
   ) {
     let host = url;
     try {
@@ -111,6 +141,11 @@ export function getProxyDispatcher(proxyUrl?: string): ProxyAgent | undefined {
 }
 
 export async function httpText(url: string, init: RequestInit = {}, opts: HttpOptions = {}): Promise<string> {
+  return (await httpRaw(url, init, opts)).body;
+}
+
+/** Like httpText but also returns the response headers and status (e.g. credit headers). */
+export async function httpRaw(url: string, init: RequestInit = {}, opts: HttpOptions = {}): Promise<{ body: string; headers: Headers; status: number }> {
   const timeout = AbortSignal.timeout(opts.timeoutMs ?? 20_000);
   const signal = opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout;
   const headers: Record<string, string> = {
@@ -124,18 +159,23 @@ export async function httpText(url: string, init: RequestInit = {}, opts: HttpOp
   // so proxied requests must go through undici's own fetch.
   const res = dispatcher ? ((await undiciFetch(url, fetchInit as any)) as unknown as Response) : await fetch(url, fetchInit);
   const body = await res.text();
-  if (!res.ok) throw new HttpError(res.status, body, url, res.headers.get("retry-after"));
-  return body;
+  if (!res.ok) throw new HttpError(res.status, body, url, res.headers.get("retry-after"), res.headers);
+  return { body, headers: res.headers, status: res.status };
 }
 
 export async function httpJson<T = unknown>(url: string, init: RequestInit = {}, opts: HttpOptions = {}): Promise<T> {
-  const text = await httpText(
+  return (await httpJsonWithMeta<T>(url, init, opts)).data;
+}
+
+/** JSON request that also returns the response headers (credit / cache / engine headers). */
+export async function httpJsonWithMeta<T = unknown>(url: string, init: RequestInit = {}, opts: HttpOptions = {}): Promise<{ data: T; headers: Headers }> {
+  const { body: text, headers } = await httpRaw(
     url,
     { ...init, headers: { accept: "application/json", ...Object.fromEntries(new Headers(init.headers ?? undefined)) } },
     opts,
   );
   try {
-    return JSON.parse(text) as T;
+    return { data: JSON.parse(text) as T, headers };
   } catch {
     throw new Error(`Invalid response from ${safeHost(url)} (not JSON): ${text.slice(0, 120)}`);
   }

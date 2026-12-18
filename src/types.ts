@@ -27,6 +27,22 @@ export interface KeyEntry {
   proxyUrl?: string;
   baseUrl?: string;
   balance?: KeyBalance;
+  /** Searlo: AI answers allowed per UTC day on this key (default 20 for accounts that never bought credits; 0/null = unlimited). */
+  aiDailyLimit?: number | null;
+}
+
+/** Local per-key AI answer quota (Searlo free accounts: 20 per UTC day). */
+export interface AiKeyQuota {
+  engine: string;
+  keyId?: string;
+  keyLabel?: string;
+  usedToday: number;
+  /** null = unlimited */
+  dailyLimit: number | null;
+  /** ISO time of the next reset (00:00 UTC). */
+  resetAt: string;
+  /** Set while the key is cooled after an upstream daily-cap 429, until resetAt. */
+  cooledUntil?: string;
 }
 
 export interface SearchItem {
@@ -68,12 +84,39 @@ export interface SerpInput {
   hl?: string;
   num?: number;
   page?: number;
+  /** Serper-style Google time/sort filter, e.g. "qdr:w" or "qdr:d3". */
+  tbs?: string;
+  /** Serper-style location: a country ("Germany") or a city/state ("Austin, Texas, United States"). */
+  location?: string;
+  /** Ask for the full results page (local pack, People Also Ask, knowledge graph, related searches, AI Overview). Costs more. */
+  rich?: boolean;
+  /** With rich: include the AI Overview (default true). */
+  aiOverview?: boolean;
+}
+
+export interface SerpAiOverview {
+  text: string;
+  markdown?: string;
+  references: { position?: number; title?: string; url: string; domain?: string; label?: string; redirectUrl?: string | null }[];
+  complete?: boolean;
+  rendered?: boolean;
 }
 
 export interface SerpOutcome {
   organic: SerpOrganicItem[];
   totalResults?: number | null;
   pagesFetched?: number;
+  /** Input parts the provider could not honour (e.g. dropped tbs parts). */
+  warnings?: string[];
+  /** Local pack (rich SERP only). */
+  places?: MapsPlace[];
+  peopleAlsoAsk?: { question: string; snippet?: string; link?: string }[];
+  knowledgeGraph?: Record<string, unknown> | null;
+  relatedSearches?: { query: string }[];
+  aiOverview?: SerpAiOverview | null;
+  answerBox?: Record<string, unknown> | null;
+  /** Credits the provider says it charged (X-Credits-Deducted). */
+  creditsDeducted?: number;
 }
 
 export interface MapsInput {
@@ -120,12 +163,19 @@ export interface AiInput {
   platform: string;
   gl?: string;
   hl?: string;
+  /** Skip the provider's answer cache (Searlo cache=false). Billed as usual. */
+  fresh?: boolean;
+  /** When the answer looks cut short, retry once with a fresh run (counts quota and is billed again). */
+  retryIncomplete?: boolean;
 }
 
 export interface AiCitation {
   url: string;
   title?: string;
   domain?: string;
+  index?: number;
+  snippet?: string;
+  date?: string;
 }
 
 export interface AiOutcome {
@@ -135,7 +185,23 @@ export interface AiOutcome {
   platform: string;
   model?: string;
   complete?: boolean;
+  /** True when the answer looks cut short (provider complete=false or local heuristics); see truncatedReason. */
+  truncated?: boolean;
+  truncatedReason?: string;
+  /** True when retryIncomplete triggered a second (fresh) run. */
+  retried?: boolean;
   related?: string[];
+  /** Unique cited domains. */
+  sources?: string[];
+  /** Served from the provider's own answer cache (still billed). */
+  cached?: boolean;
+  /** The provider merged this call with an identical one in flight (each still billed). */
+  upstreamCoalesced?: boolean;
+  creditsDeducted?: number;
+  threadUrl?: string | null;
+  fetchedAt?: string;
+  /** Local AI quota of the key used, after this call. */
+  quota?: AiKeyQuota;
 }
 
 export interface EmailInput {
@@ -218,6 +284,10 @@ export interface EngineAdapter {
   verifyEmail?(input: EmailInput, ctx: EngineContext): Promise<EmailOutcome>;
   remoteQuota?(ctx: EngineContext): Promise<RemoteQuota>;
   checkKeyBalance?(entry: KeyEntry, ctx: EngineContext): Promise<KeyBalance>;
+  /** SERP: reason this request cannot be served by this engine (skipped without a call), or null. */
+  serpIneligible?(input: SerpInput): string | null;
+  /** Live per-key info for the dashboard (fresher balance from response headers, AI quota). */
+  keyInfo?(entry: KeyEntry): { balance?: KeyBalance; aiQuota?: AiKeyQuota };
 }
 
 export interface Attempt {

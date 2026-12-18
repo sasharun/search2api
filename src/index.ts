@@ -8,6 +8,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { ConfigStore, configDir, syncEngineKeys, type PolyConfig } from "./config.js";
+import { initSearloState } from "./engines/searlo-state.js";
 import {
   ADAPTERS,
   SEARCH_ORDER,
@@ -153,6 +154,7 @@ async function main(): Promise<void> {
     store.save(cfg);
   }
   const getConfig = () => (cfg = store.load(defaults));
+  initSearloState(path.join(configDir(), "searlo-state.json"));
   const usage = new UsageStore(configDir());
   const history = new HistoryStore(path.join(configDir(), "history.json"));
   const metrics = new MetricsStore(path.join(configDir(), "metrics.json"), path.join(configDir(), "history.json"));

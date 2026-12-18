@@ -1,4 +1,4 @@
-import type { EngineAdapter, EngineContext, KeyBalance, RemoteQuota } from "./types.js";
+import type { AiKeyQuota, EngineAdapter, EngineContext, KeyBalance, RemoteQuota } from "./types.js";
 import type { PolyConfig } from "./config.js";
 import type { EngineUsage, UsageStore } from "./usage.js";
 import { quotaStatus, remainingPct, type QuotaStatus } from "./quota.js";
@@ -15,6 +15,10 @@ export interface PublicKeyRow {
   proxyUrlMasked: string;
   baseUrl: string;
   balance: KeyBalance | null;
+  /** Configured AI answers per UTC day (Searlo); null = unlimited, undefined = engine default. */
+  aiDailyLimit?: number | null;
+  /** Local AI quota (Searlo): aiUsedToday / aiDailyLimit / resetAt. */
+  aiQuota?: AiKeyQuota;
   cooledUntil: number;
   cooldownReason?: string;
   lastUsedAt?: number;
@@ -210,6 +214,12 @@ export async function buildStatus(
 
     const publicKeys: PublicKeyRow[] = keyEntries.map((k, idx) => {
       const rt = getKeyRuntime(meta.id, k.key);
+      let info: ReturnType<NonNullable<typeof adapter.keyInfo>> = {};
+      try {
+        info = adapter.keyInfo?.(k) ?? {};
+      } catch {
+        info = {};
+      }
       return {
         id: k.id,
         label: k.label || `Key #${idx + 1}`,
@@ -217,7 +227,9 @@ export async function buildStatus(
         enabled: k.enabled,
         proxyUrlMasked: maskExtraValue("proxyUrl", k.proxyUrl),
         baseUrl: k.baseUrl || "",
-        balance: k.balance ?? null,
+        balance: info.balance ?? k.balance ?? null,
+        ...(k.aiDailyLimit !== undefined ? { aiDailyLimit: k.aiDailyLimit } : {}),
+        ...(info.aiQuota ? { aiQuota: info.aiQuota } : {}),
         cooledUntil: rt.cooledUntil,
         cooldownReason: rt.reason,
         lastUsedAt: rt.lastUsedAt,
