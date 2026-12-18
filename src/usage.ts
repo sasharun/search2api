@@ -9,6 +9,7 @@ export interface EngineUsage {
   maps?: number;
   ai?: number;
   email?: number;
+  browse?: number;
   errors: number;
   /** Provider quota units; legacy records fall back to successful request count. */
   consumed?: number;
@@ -50,9 +51,10 @@ export class UsageStore {
             ...(rec.maps !== undefined ? { maps: num(rec.maps) } : {}),
             ...(rec.ai !== undefined ? { ai: num(rec.ai) } : {}),
             ...(rec.email !== undefined ? { email: num(rec.email) } : {}),
+            ...(rec.browse !== undefined ? { browse: num(rec.browse) } : {}),
             errors: num(rec.errors),
             consumed: typeof rec.consumed === "number" && Number.isFinite(rec.consumed) && rec.consumed >= 0
-              ? rec.consumed : num(rec.search) + num(rec.fetch) + num(rec.serp) + num(rec.maps) + num(rec.ai) + num(rec.email),
+              ? rec.consumed : num(rec.search) + num(rec.fetch) + num(rec.serp) + num(rec.maps) + num(rec.ai) + num(rec.email) + num(rec.browse),
             lastError: typeof rec.lastError === "string" ? rec.lastError : undefined,
             lastUsed: typeof rec.lastUsed === "string" ? rec.lastUsed : undefined,
           };
@@ -78,7 +80,7 @@ export class UsageStore {
     return `${part("year")}-${part("month")}-${part("day")}`;
   }
 
-  record(engine: string, kind: "search" | "fetch" | "serp" | "maps" | "ai" | "email", error?: string, consumption = 1, timeZone = "UTC"): void {
+  record(engine: string, kind: "search" | "fetch" | "serp" | "maps" | "ai" | "email" | "browse", error?: string, consumption = 1, timeZone = "UTC"): void {
     if (!Number.isFinite(consumption) || consumption < 0) throw new Error("Invalid quota consumption");
     const now = new Date();
     const day = this.dayKey(now, timeZone);
@@ -92,7 +94,7 @@ export class UsageStore {
           e.errors += 1;
           e.lastError = `${now.toISOString()}: ${error}`;
         } else {
-          e.consumed = (e.consumed ?? e.search + e.fetch + (e.serp ?? 0) + (e.maps ?? 0) + (e.ai ?? 0) + (e.email ?? 0)) + consumption;
+          e.consumed = (e.consumed ?? e.search + e.fetch + (e.serp ?? 0) + (e.maps ?? 0) + (e.ai ?? 0) + (e.email ?? 0) + (e.browse ?? 0)) + consumption;
           e[kind] = (e[kind] ?? 0) + 1;
           e.lastUsed = now.toISOString();
         }

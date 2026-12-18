@@ -1,4 +1,5 @@
-import type { AiInput, AiOutcome, AiResponse, AnyInput, Attempt, Capability, EmailInput, EmailOutcome, EmailResponse, EngineAdapter, EngineContext, FetchInput, FetchResponse, HistoryRecord, MapsInput, MapsOutcome, MapsResponse, SearchInput, SearchOutcome, SearchResponse, SerpInput, SerpOutcome, SerpResponse } from './types.js';
+import type { AiInput, AiOutcome, AiResponse, AnyInput, Attempt, BrowseInput, BrowseOutcome, BrowseResponse, Capability, EmailInput, EmailOutcome, EmailResponse, EngineAdapter, EngineContext, FetchInput, FetchResponse, HistoryRecord, MapsInput, MapsOutcome, MapsResponse, SearchInput, SearchOutcome, SearchResponse, SerpInput, SerpOutcome, SerpResponse } from './types.js';
+import { BROWSE_FORMATS } from './types.js';
 import type { EngineConfig, PolyConfig } from './config.js';
 import type { UsageStore } from './usage.js';
 import { quotaStatus, remainingPct, requestCost } from './quota.js';
@@ -41,10 +42,11 @@ export function isCapabilityEnabled(e: EngineConfig, kind: Capability): boolean 
   if (kind === 'maps') return e.mapsEnabled === true;
   if (kind === 'ai') return e.aiEnabled === true;
   if (kind === 'email') return e.emailEnabled === true;
+  if (kind === 'browse') return e.browseEnabled === true;
   return e.serpEnabled !== false;
 }
 
-export const KIND_LABEL: Record<Capability, string> = { search: 'Search', fetch: 'Fetch', serp: 'SERP', maps: 'Maps', ai: 'AI', email: 'Email' };
+export const KIND_LABEL: Record<Capability, string> = { search: 'Search', fetch: 'Fetch', serp: 'SERP', maps: 'Maps', ai: 'AI', email: 'Email', browse: 'Browse' };
 
 export function handlerFor(adapter: EngineAdapter | undefined, kind: Capability): unknown {
   if (!adapter) return undefined;
@@ -55,6 +57,7 @@ export function handlerFor(adapter: EngineAdapter | undefined, kind: Capability)
     case 'maps': return adapter.maps;
     case 'ai': return adapter.aiAnswer;
     case 'email': return adapter.verifyEmail;
+    case 'browse': return adapter.browse;
   }
 }
 
@@ -66,6 +69,7 @@ export function routeOrder(cfg: PolyConfig, kind: Capability, platform?: string)
     case 'serp': return cfg.serpOrder ?? [];
     case 'maps': return cfg.mapsOrder ?? [];
     case 'email': return cfg.emailOrder ?? [];
+    case 'browse': return cfg.browseOrder ?? [];
     case 'ai': {
       const own = platform ? cfg.aiPlatformOrder?.[platform] : undefined;
       if (own?.length) return [...own, ...(cfg.aiOrder ?? []).filter(id => !own.includes(id))];
@@ -83,6 +87,7 @@ export function timeoutSecFor(cfg: PolyConfig, kind: Capability): number {
     case 'maps': return s.mapsTimeoutSec ?? 30;
     case 'ai': return s.aiTimeoutSec ?? 200;
     case 'email': return s.emailTimeoutSec ?? 60;
+    case 'browse': return s.browseTimeoutSec ?? 90;
   }
 }
 
@@ -100,7 +105,7 @@ export function hasAvailableCredentials(adapter: EngineAdapter, e: EngineConfig,
 
 /** Identical concurrent requests share one upstream call (env S2A_COALESCE=0 turns it off). */
 interface Inflight { promise: Promise<ExecResult>; waiters: number; controller: AbortController; }
-type ExecValue = SearchOutcome | SerpOutcome | string | MapsOutcome | AiOutcome | EmailOutcome;
+type ExecValue = SearchOutcome | SerpOutcome | string | MapsOutcome | AiOutcome | EmailOutcome | BrowseOutcome;
 type ExecResult = { value: ExecValue; engine: string; attempts: Attempt[] };
 
 export class SearchRouter {
@@ -118,7 +123,7 @@ export class SearchRouter {
     // Legacy routes share one health record per engine; maps/ai/email get their own
     // (AI per platform), so a slow ChatGPT answer never cools the engine's maps route.
     const id = c.healthKey;
-    const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl, k.aiDailyLimit]), c.ctx.extra]);
+    const identity = JSON.stringify([c.ctx.apiKey, c.ctx.keys?.map((k) => [k.id, k.enabled, k.proxyUrl, k.baseUrl, k.aiDailyLimit, k.browserProxyUrl]), c.ctx.extra]);
     let state = this.health.get(id);
     if (!state || state.identity !== identity) { state = { identity, failures: 0, until: 0, reserved: 0 }; this.health.set(id, state); }
     return state;
@@ -319,13 +324,16 @@ export class SearchRouter {
               ? `${(input as AiInput).query} [${(input as AiInput).platform}]`
               : kind === 'email'
                 ? (input as EmailInput).email
-                : (input as FetchInput).url;
+                : kind === 'browse'
+                  ? `${(input as BrowseInput).url} [${(input as BrowseInput).format ?? 'markdown'}${(input as BrowseInput).proxyUrl ? ' +proxyUrl' : ''}${(input as BrowseInput).useProxy ? ' +useProxy' : ''}]`
+                  : (input as FetchInput).url;
     const aiPlatform = kind === 'ai' ? (input as AiInput).platform : undefined;
     try {
       const { candidates, earliestRetryAt, skipped } = await this.chain(kind, signal, opts, kind === 'search' ? input as SearchInput : undefined, aiPlatform, kind === 'serp' ? input as SerpInput : undefined);
       attempts.push(...skipped);
       let failedCount = 0;
       let quotaFailures = 0;
+      let requestErrors = 0;
       let details: Record<string, unknown> | undefined;
       if (!candidates.length) {
         const retryHint = earliestRetryAt ? `（所有候选引擎冷却中，最早 ${Math.max(1, Math.ceil((earliestRetryAt - this.now()) / 1000))}s 后恢复）` : '';
@@ -370,6 +378,7 @@ export class SearchRouter {
           attempts.push({ engine: c.adapter.meta.id, ok: false, ms: elapsed, error });
           failedCount++;
           if (err instanceof QuotaExhaustedError) quotaFailures++;
+          if ((err as any)?.details?.retryable === false && err instanceof TargetFetchError) requestErrors++;
           if ((err as any)?.details && typeof (err as any).details === 'object') details = { ...(details ?? {}), ...(err as any).details };
           continue;
         } finally {
@@ -400,9 +409,11 @@ export class SearchRouter {
         throw new RouterError(`${label}${aiPlatform ? ` (${aiPlatform})` : ''} 额度已用完：${attempts.filter(a => !a.ok).map(a => a.error).join('；')}`, attempts, 'QUOTA_EXHAUSTED', details);
       }
       const message = failedCount === candidates.length
-        ? `全部 ${failedCount} 个 ${label} 引擎均失败。`
+        ? `全部 ${failedCount} 个 ${label} 引擎均失败。${kind === 'browse' ? attempts.filter(a => !a.ok).map(a => a.error).join('；') : ''}`
         : '可用免费额度已耗尽。';
-      throw new RouterError(message, attempts, 'UPSTREAM_FAILURE', details);
+      // Every engine refused the request itself (e.g. Steel deposit_required / invalid_request): the caller must change it.
+      const requestRefused = failedCount > 0 && failedCount === candidates.length && requestErrors === failedCount;
+      throw new RouterError(message, attempts, requestRefused ? 'INVALID_INPUT' : 'UPSTREAM_FAILURE', details);
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       this.opts.history?.record({ kind, input: rawInput, engine: null, ok: false, ms: Date.now() - start, attempts, error: message });
@@ -419,6 +430,7 @@ export class SearchRouter {
       case 'maps': return c.adapter.maps!(input as MapsInput, c.ctx);
       case 'ai': return c.adapter.aiAnswer!(input as AiInput, c.ctx);
       case 'email': return c.adapter.verifyEmail!(input as EmailInput, c.ctx);
+      case 'browse': return c.adapter.browse!(input as BrowseInput, c.ctx);
     }
   }
 
@@ -501,6 +513,56 @@ export class SearchRouter {
     return out;
   }
 
+  /** Rendered page through a cloud browser (Steel quick actions, or a full session with your own proxyUrl). */
+  async browse(input: BrowseInput, opts: RouterOptions = {}): Promise<BrowseResponse> {
+    const raw = String(input.url ?? '').trim();
+    if (!raw) throw new RouterError('url 不能为空', [], 'INVALID_INPUT');
+    let parsed: URL;
+    try { parsed = new URL(/^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : `https://${raw}`); }
+    catch { throw new RouterError(`无效的 URL: ${raw}`, [], 'INVALID_INPUT'); }
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new RouterError(`仅支持 http:// 或 https:// 网址，收到: ${parsed.protocol}`, [], 'INVALID_INPUT');
+    const format = (input.format ?? 'markdown') as BrowseInput['format'];
+    if (!(BROWSE_FORMATS as readonly string[]).includes(String(format))) {
+      throw new RouterError(`不支持的 format: ${String(format)}（可选: ${BROWSE_FORMATS.join(', ')}）`, [], 'INVALID_INPUT');
+    }
+    const num = (v: unknown, name: string, min: number, max: number): number | undefined => {
+      if (v === undefined || v === null || v === '') return undefined;
+      const n = Number(v);
+      if (!Number.isFinite(n) || n < min || n > max) throw new RouterError(`${name} 须为 ${min}-${max} 的数字`, [], 'INVALID_INPUT');
+      return Math.round(n);
+    };
+    const delay = num(input.delay, 'delay', 0, 30_000);
+    const timeout = num(input.timeout, 'timeout', 5, 300);
+    const maxChars = num(input.maxChars, 'maxChars', 0, 5_000_000);
+    const region = typeof input.region === 'string' && input.region.trim() ? input.region.trim().toLowerCase() : undefined;
+    if (region && !/^[a-z0-9-]{2,32}$/.test(region)) throw new RouterError(`无效的 region: ${region}`, [], 'INVALID_INPUT');
+    const proxyUrl = typeof input.proxyUrl === 'string' && input.proxyUrl.trim() ? input.proxyUrl.trim() : undefined;
+    if (proxyUrl) {
+      let p: URL;
+      try { p = new URL(proxyUrl); } catch { throw new RouterError('proxyUrl 格式无效（应为 http://user:pass@host:port）', [], 'INVALID_INPUT'); }
+      if (!['http:', 'https:', 'socks5:'].includes(p.protocol)) throw new RouterError(`proxyUrl 仅支持 http/https/socks5，收到: ${p.protocol}`, [], 'INVALID_INPUT');
+      if (input.useProxy === true) throw new RouterError('proxyUrl 与 useProxy 不能同时使用', [], 'INVALID_INPUT');
+      if (format === 'pdf') throw new RouterError('format=pdf 不支持 proxyUrl（会话模式只取页面内容和截图）', [], 'INVALID_INPUT');
+    }
+    const clean: BrowseInput = {
+      url: parsed.toString(),
+      format,
+      ...(input.screenshot === true ? { screenshot: true } : {}),
+      ...(input.pdf === true ? { pdf: true } : {}),
+      ...(input.fullPage === true ? { fullPage: true } : {}),
+      ...(input.useProxy === true ? { useProxy: true } : {}),
+      ...(proxyUrl ? { proxyUrl } : {}),
+      ...(delay !== undefined ? { delay } : {}),
+      ...(region ? { region } : {}),
+      ...(timeout !== undefined ? { timeout } : {}),
+      ...(maxChars !== undefined ? { maxChars } : {}),
+      ...(input.includeLinks === true ? { includeLinks: true } : {}),
+      ...(input.base64 === true ? { base64: true } : {}),
+    };
+    const { value, engine, attempts, coalesced } = await this.executeShared('browse', clean, opts);
+    return { ...(value as BrowseOutcome), engine, attempts, ...(coalesced ? { coalesced } : {}) };
+  }
+
   async search(input: SearchInput, opts: RouterOptions = {}): Promise<SearchResponse> {
     try {
       input = normalizeSearchTime(input, this.now());
@@ -551,6 +613,10 @@ function summarize(kind: Capability, value: ExecValue): NonNullable<HistoryRecor
       return { chars: v.answerMarkdown.length, count: v.citations.length, answer: v.answerMarkdown.slice(0, 3000), citations: v.citations.slice(0, 20) };
     }
     case 'email': return { count: 1, email: value as EmailOutcome };
+    case 'browse': {
+      const { content, links, screenshotBase64, ...rest } = value as BrowseOutcome;
+      return { chars: content.length, count: (value as BrowseOutcome).linksCount, markdown: content.slice(0, 3000), browse: rest };
+    }
     default: return { count: (value as SearchOutcome).items.length, items: (value as SearchOutcome).items };
   }
 }

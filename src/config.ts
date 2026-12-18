@@ -15,6 +15,7 @@ export interface EngineConfig {
   mapsEnabled?: boolean;
   aiEnabled?: boolean;
   emailEnabled?: boolean;
+  browseEnabled?: boolean;
   /** Legacy comma-separated key string; auto-migrated into `keys` and kept in sync for backward compatibility. */
   apiKey?: string;
   /** Structured per-key pool with individual label, toggle, proxy, optional baseUrl, and cached balance. */
@@ -38,6 +39,8 @@ export interface Settings {
   mapsTimeoutSec?: number;
   aiTimeoutSec?: number;
   emailTimeoutSec?: number;
+  /** Browse (rendered page fetch via a cloud browser) total timeout in seconds (5..300, default 90). */
+  browseTimeoutSec?: number;
   /** Per AI platform switch (chatgpt, copilot, gemini, ...); missing = enabled. */
   aiPlatforms?: Record<string, boolean>;
   defaultNumResults?: number | null;
@@ -51,6 +54,7 @@ export interface PolyConfig {
   mapsOrder?: string[];
   aiOrder?: string[];
   emailOrder?: string[];
+  browseOrder?: string[];
   /** Optional per-platform AI engine order; a platform without an entry uses aiOrder. */
   aiPlatformOrder?: Record<string, string[]>;
   settings: Settings;
@@ -74,6 +78,7 @@ export interface ConfigDefaults {
   mapsOrder?: string[];
   aiOrder?: string[];
   emailOrder?: string[];
+  browseOrder?: string[];
   defaultEnabled: Record<string, boolean>;
   defaultSearchEnabled?: Record<string, boolean>;
   defaultFetchEnabled?: Record<string, boolean>;
@@ -81,6 +86,7 @@ export interface ConfigDefaults {
   defaultMapsEnabled?: Record<string, boolean>;
   defaultAiEnabled?: Record<string, boolean>;
   defaultEmailEnabled?: Record<string, boolean>;
+  defaultBrowseEnabled?: Record<string, boolean>;
   requiredKeyIds?: string[];
 }
 
@@ -114,6 +120,7 @@ export function syncEngineKeys(engine: EngineConfig): EngineConfig {
         proxyUrl: typeof raw.proxyUrl === "string" && raw.proxyUrl.trim() ? raw.proxyUrl.trim() : undefined,
         baseUrl: typeof raw.baseUrl === "string" && raw.baseUrl.trim() ? raw.baseUrl.trim() : undefined,
         balance: raw.balance && typeof raw.balance === "object" ? raw.balance : undefined,
+        ...(typeof raw.browserProxyUrl === "string" && raw.browserProxyUrl.trim() ? { browserProxyUrl: raw.browserProxyUrl.trim() } : {}),
         ...(raw.aiDailyLimit === null || (typeof raw.aiDailyLimit === "number" && Number.isInteger(raw.aiDailyLimit) && raw.aiDailyLimit >= 0)
           ? { aiDailyLimit: raw.aiDailyLimit }
           : {}),
@@ -157,6 +164,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
             mapsEnabled: typeof e.mapsEnabled === "boolean" ? e.mapsEnabled : d.defaultMapsEnabled?.[e.id] ?? false,
             aiEnabled: typeof e.aiEnabled === "boolean" ? e.aiEnabled : d.defaultAiEnabled?.[e.id] ?? false,
             emailEnabled: typeof e.emailEnabled === "boolean" ? e.emailEnabled : d.defaultEmailEnabled?.[e.id] ?? false,
+            browseEnabled: typeof e.browseEnabled === "boolean" ? e.browseEnabled : d.defaultBrowseEnabled?.[e.id] ?? false,
             apiKey: typeof e.apiKey === "string" && e.apiKey.trim() ? e.apiKey.trim() : undefined,
             keys: Array.isArray(e.keys) ? e.keys : undefined,
             extra:
@@ -183,6 +191,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
           mapsEnabled: d.defaultMapsEnabled?.[id] ?? false,
           aiEnabled: d.defaultAiEnabled?.[id] ?? false,
           emailEnabled: d.defaultEmailEnabled?.[id] ?? false,
+          browseEnabled: d.defaultBrowseEnabled?.[id] ?? false,
         }),
       );
     }
@@ -216,6 +225,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
   const mapsOrder = normalizeOrder((raw as any)?.mapsOrder, d.mapsOrder ?? []);
   const aiOrder = normalizeOrder((raw as any)?.aiOrder, d.aiOrder ?? []);
   const emailOrder = normalizeOrder((raw as any)?.emailOrder, d.emailOrder ?? []);
+  const browseOrder = normalizeOrder((raw as any)?.browseOrder, d.browseOrder ?? []);
   const rawPlatformOrder = (raw as any)?.aiPlatformOrder;
   const aiPlatformOrder: Record<string, string[]> = {};
   if (rawPlatformOrder && typeof rawPlatformOrder === "object" && !Array.isArray(rawPlatformOrder)) {
@@ -265,6 +275,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
     mapsOrder,
     aiOrder,
     emailOrder,
+    browseOrder,
     ...(Object.keys(aiPlatformOrder).length ? { aiPlatformOrder } : {}),
     settings: {
       port: Number.isInteger(s.port) && s.port >= 1024 && s.port <= 65535 ? s.port : 6277,
@@ -288,6 +299,7 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
       mapsTimeoutSec: clampSec(s.mapsTimeoutSec, 30),
       aiTimeoutSec: clampSec(s.aiTimeoutSec, 200),
       emailTimeoutSec: clampSec(s.emailTimeoutSec, 60),
+      browseTimeoutSec: clampSec(s.browseTimeoutSec, 90),
       aiPlatforms: Object.fromEntries(
         Object.entries(s.aiPlatforms && typeof s.aiPlatforms === "object" && !Array.isArray(s.aiPlatforms) ? s.aiPlatforms : {}).filter(
           ([k, v]) => /^[a-z0-9_-]{1,32}$/.test(k) && typeof v === "boolean",

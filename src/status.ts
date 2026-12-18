@@ -19,6 +19,8 @@ export interface PublicKeyRow {
   aiDailyLimit?: number | null;
   /** Local AI quota (Searlo): aiUsedToday / aiDailyLimit / resetAt. */
   aiQuota?: AiKeyQuota;
+  /** Steel: per-key browser proxy (masked). */
+  browserProxyUrlMasked?: string;
   cooledUntil: number;
   cooldownReason?: string;
   lastUsedAt?: number;
@@ -62,6 +64,10 @@ export interface StatusRow {
   mapsPosition: number;
   aiPosition: number;
   emailPosition: number;
+  browseEnabled: boolean;
+  browseAvailable: boolean;
+  browseEligible: boolean;
+  browsePosition: number;
   aiPlatforms: string[];
   hasKey: boolean;
   keyCount: number;
@@ -114,7 +120,7 @@ export function maskKey(key?: string): string {
 
 export function maskExtraValue(field: string, value?: string): string {
   if (!value) return "";
-  if (field === "proxyUrl") {
+  if (field === "proxyUrl" || /proxyurl$/i.test(field)) {
     try {
       const u = new URL(value);
       if (u.password) u.password = "***";
@@ -195,6 +201,7 @@ export async function buildStatus(
     maps: new Map((cfg.mapsOrder ?? []).map((id, i) => [id, i] as const)),
     ai: new Map((cfg.aiOrder ?? []).map((id, i) => [id, i] as const)),
     email: new Map((cfg.emailOrder ?? []).map((id, i) => [id, i] as const)),
+    browse: new Map((cfg.browseOrder ?? []).map((id, i) => [id, i] as const)),
   };
 
   const rows = adapters.map(async (adapter): Promise<StatusRow> => {
@@ -229,6 +236,7 @@ export async function buildStatus(
         baseUrl: k.baseUrl || "",
         balance: info.balance ?? k.balance ?? null,
         ...(k.aiDailyLimit !== undefined ? { aiDailyLimit: k.aiDailyLimit } : {}),
+        ...(k.browserProxyUrl ? { browserProxyUrlMasked: maskExtraValue("proxyUrl", k.browserProxyUrl) } : {}),
         ...(info.aiQuota ? { aiQuota: info.aiQuota } : {}),
         cooledUntil: rt.cooledUntil,
         cooldownReason: rt.reason,
@@ -245,7 +253,7 @@ export async function buildStatus(
     const fetchAvailable = meta.capabilities.includes("fetch") && hasAvailableCredentials(adapter, e, "fetch");
     const serpAvailable = meta.capabilities.includes("serp") && hasAvailableCredentials(adapter, e, "serp");
     const extra = Object.fromEntries(
-      (["maps", "ai", "email"] as const).flatMap((k) => {
+      (["maps", "ai", "email", "browse"] as const).flatMap((k) => {
         const supported = meta.capabilities.includes(k);
         const en = supported && isCapabilityEnabled(e, k);
         const av = supported && hasAvailableCredentials(adapter, e, k);
@@ -256,7 +264,7 @@ export async function buildStatus(
           [`${k}Position`, extraPos[k].has(meta.id) ? (extraPos[k].get(meta.id) as number) : -1],
         ];
       }),
-    ) as Pick<StatusRow, "mapsEnabled" | "aiEnabled" | "emailEnabled" | "mapsAvailable" | "aiAvailable" | "emailAvailable" | "mapsEligible" | "aiEligible" | "emailEligible" | "mapsPosition" | "aiPosition" | "emailPosition">;
+    ) as Pick<StatusRow, "mapsEnabled" | "aiEnabled" | "emailEnabled" | "mapsAvailable" | "aiAvailable" | "emailAvailable" | "mapsEligible" | "aiEligible" | "emailEligible" | "mapsPosition" | "aiPosition" | "emailPosition" | "browseEnabled" | "browseAvailable" | "browseEligible" | "browsePosition">;
 
     return {
       id: meta.id,

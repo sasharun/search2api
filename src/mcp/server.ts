@@ -264,6 +264,48 @@ export function buildMcpServer(deps: McpDeps): McpServer {
   );
 
   server.registerTool(
+    "browse_page",
+    {
+      title: "Browse Page (cloud browser)",
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      description:
+        "Open a URL in a real cloud browser (Steel) and return the rendered page: markdown (default), html, cleaned_html, readability text or the link list, plus title, HTTP status and final URL; or capture it as a hosted screenshot / PDF URL. Use it for JavaScript-heavy pages that fetch_url returns empty or broken; fetch_url is cheaper for static pages. Each call is billed by the provider (Steel /scrape about $0.005 plus a few seconds of browser time; screenshot / pdf only browser time). Bot walls (e.g. DataDome on G2) can still answer with a captcha page; the result then says blocked=true. useProxy needs a verified Steel account (else deposit_required, never retried); proxyUrl runs the page through your own proxy in a full session. This is a one-shot page read, not an interactive agent.",
+      inputSchema: {
+        url: z.string().min(1).describe("Page URL (https:// is assumed when the scheme is missing)"),
+        format: z.enum(["markdown", "html", "cleaned_html", "readability", "links", "screenshot", "pdf"]).optional().describe("What to return; default markdown. screenshot / pdf return a hosted file URL."),
+        screenshot: z.boolean().optional().describe("Also return a hosted screenshot URL with the content"),
+        pdf: z.boolean().optional().describe("Also return a hosted PDF URL with the content"),
+        fullPage: z.boolean().optional().describe("format=screenshot: capture the whole page"),
+        delay: z.number().int().min(0).max(30000).optional().describe("Milliseconds to wait after load before reading (for late-rendering pages)"),
+        maxChars: z.number().int().min(0).optional().describe("Cut content to this many characters (default 100000; 0 = no cut)"),
+        includeLinks: z.boolean().optional().describe("Also return the page's links"),
+        useProxy: z.boolean().optional().describe("Provider residential proxy (Steel: needs a $10 verified account). Default off."),
+        proxyUrl: z.string().optional().describe("Your own proxy for the browser (http(s)://user:pass@host:port or socks5://); runs a full session"),
+        region: z.string().optional().describe("Provider region, e.g. us-east"),
+        engine: z.string().optional().describe("Preferred browse engine id; failover stays active."),
+      },
+    },
+    async ({ url, format, screenshot, pdf, fullPage, delay, maxChars, includeLinks, useProxy, proxyUrl, region, engine }, extra) => {
+      const r = await withRouterDiagnostics(
+        deps.router.browse({ url, format, screenshot, pdf, fullPage, delay, maxChars, includeLinks, useProxy, proxyUrl, region }, { preferEngine: engine, signal: signalOf(extra) }),
+      );
+      const head = [`${r.title ? `${r.title} — ` : ""}${r.finalUrl ?? r.url} [HTTP ${r.statusCode ?? "?"}] via ${r.engine} (${r.format}${r.mode === "session" ? ", session" : ""})`];
+      if (r.truncated) head.push(`Truncated to ${r.contentChars} of ${r.totalChars} chars (maxChars).`);
+      if (r.blocked) head.push(`Blocked: ${r.blockedReason}`);
+      for (const w of r.warnings ?? []) if (!r.blocked || !w.includes(r.blockedReason ?? "\u0000")) head.push(`Note: ${w}`);
+      if (r.screenshotUrl) head.push(`Screenshot: ${r.screenshotUrl}`);
+      if (r.pdfUrl) head.push(`PDF: ${r.pdfUrl}`);
+      const fo = failoverLine(r.attempts);
+      if (fo) head.push(fo);
+      const { attempts, screenshotBase64, ...rest } = r;
+      return {
+        structuredContent: { ...rest },
+        content: [{ type: "text", text: [...head, r.content].filter(Boolean).join("\n\n") }],
+      };
+    },
+  );
+
+  server.registerTool(
     "get_engine_status",
     {
       title: "Engine Status",

@@ -1,7 +1,7 @@
-export type Capability = "search" | "fetch" | "serp" | "maps" | "ai" | "email";
+export type Capability = "search" | "fetch" | "serp" | "maps" | "ai" | "email" | "browse";
 
 /** Route types added after search/fetch/serp; each has its own order, toggle and timeout. */
-export const EXTRA_CAPABILITIES = ["maps", "ai", "email"] as const;
+export const EXTRA_CAPABILITIES = ["maps", "ai", "email", "browse"] as const;
 export type ExtraCapability = (typeof EXTRA_CAPABILITIES)[number];
 
 /** AI answer platforms known to search2api; an engine lists the ones it serves in meta.aiPlatforms. */
@@ -29,6 +29,8 @@ export interface KeyEntry {
   balance?: KeyBalance;
   /** Searlo: AI answers allowed per UTC day on this key (default 20 for accounts that never bought credits; 0/null = unlimited). */
   aiDailyLimit?: number | null;
+  /** Steel: default proxy the cloud browser itself uses for browse/ai sessions (own proxy, free on every plan). Not the egress proxy for API calls (proxyUrl). */
+  browserProxyUrl?: string;
 }
 
 /** Local per-key AI answer quota (Searlo free accounts: 20 per UTC day). */
@@ -228,7 +230,74 @@ export interface EmailOutcome {
   retryable?: boolean;
 }
 
-export type AnyInput = SearchInput | FetchInput | SerpInput | MapsInput | AiInput | EmailInput;
+/** What a browse call returns as `content`; screenshot / pdf return only the hosted file URL. */
+export const BROWSE_FORMATS = ["markdown", "html", "cleaned_html", "readability", "links", "screenshot", "pdf"] as const;
+export type BrowseFormat = (typeof BROWSE_FORMATS)[number];
+
+export interface BrowseInput {
+  url: string;
+  /** Default markdown. */
+  format?: BrowseFormat;
+  /** Also return a hosted screenshot / PDF URL with the page content. */
+  screenshot?: boolean;
+  pdf?: boolean;
+  /** format=screenshot: capture the whole page, not only the viewport. */
+  fullPage?: boolean;
+  /** Provider's residential proxy (Steel: needs a verified account, else deposit_required). Off unless asked. */
+  useProxy?: boolean;
+  /** Your own proxy for the cloud browser (runs a full session instead of a quick action). */
+  proxyUrl?: string;
+  /** Milliseconds to wait after load before reading the page (alias waitFor). */
+  delay?: number;
+  /** Provider region code, e.g. us-east. */
+  region?: string;
+  /** Per-call timeout in seconds (capped by the route timeout). */
+  timeout?: number;
+  /** Cut content to this many characters (default 100000; 0 = no cut). */
+  maxChars?: number;
+  /** Include the page's links with non-links formats. */
+  includeLinks?: boolean;
+  /** Session mode only (proxyUrl): return the screenshot as base64 PNG, since there is no hosted URL. */
+  base64?: boolean;
+}
+
+export interface BrowseLink {
+  url: string;
+  text?: string;
+}
+
+export interface BrowseOutcome {
+  url: string;
+  finalUrl?: string;
+  statusCode?: number | null;
+  title?: string;
+  description?: string;
+  language?: string;
+  format: BrowseFormat;
+  content: string;
+  contentChars: number;
+  /** Full length before maxChars. */
+  totalChars: number;
+  truncated: boolean;
+  links?: BrowseLink[];
+  linksCount?: number;
+  screenshotUrl?: string;
+  pdfUrl?: string;
+  /** Session mode with base64=true only. */
+  screenshotBase64?: string;
+  /** Bot wall / captcha interstitial detected in the returned page (the call is still billed). */
+  blocked?: boolean;
+  blockedReason?: string;
+  warnings?: string[];
+  /** quick = Steel quick action (/scrape, /screenshot, /pdf); session = full browser session (own proxyUrl). */
+  mode?: "quick" | "session";
+  /** Provider-reported cost in USD (session mode: GET /v1/sessions/{id}/cost). */
+  costUsd?: number;
+  /** Local estimate when the provider reports none (Launch rates). */
+  estimatedCostUsd?: number;
+}
+
+export type AnyInput = SearchInput | FetchInput | SerpInput | MapsInput | AiInput | EmailInput | BrowseInput;
 
 export interface EngineContext {
   apiKey?: string;
@@ -282,6 +351,7 @@ export interface EngineAdapter {
   maps?(input: MapsInput, ctx: EngineContext): Promise<MapsOutcome>;
   aiAnswer?(input: AiInput, ctx: EngineContext): Promise<AiOutcome>;
   verifyEmail?(input: EmailInput, ctx: EngineContext): Promise<EmailOutcome>;
+  browse?(input: BrowseInput, ctx: EngineContext): Promise<BrowseOutcome>;
   remoteQuota?(ctx: EngineContext): Promise<RemoteQuota>;
   checkKeyBalance?(entry: KeyEntry, ctx: EngineContext): Promise<KeyBalance>;
   /** SERP: reason this request cannot be served by this engine (skipped without a call), or null. */
@@ -339,6 +409,12 @@ export interface EmailResponse extends EmailOutcome {
   attempts: Attempt[];
 }
 
+export interface BrowseResponse extends BrowseOutcome {
+  engine: string;
+  coalesced?: boolean;
+  attempts: Attempt[];
+}
+
 export interface TestResult {
   ok: boolean;
   ms: number;
@@ -366,5 +442,6 @@ export interface HistoryRecord {
     answer?: string;
     citations?: AiCitation[];
     email?: EmailOutcome;
+    browse?: Omit<BrowseOutcome, "content" | "links">;
   };
 }

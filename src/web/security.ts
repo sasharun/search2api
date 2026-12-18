@@ -63,7 +63,7 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
     app.use('*', bodyLimit({ maxSize: 64 * 1024, onError: c => c.json({ error: '请求过大（最大 64 KiB）' }, 413) }));
     app.use('*', async (c, next) => {
         const pathname = c.req.path;
-        if (options.dashboardEnabled === false && !['/mcp', '/healthz', '/api/v1/search', '/api/v1/fetch', '/api/v1/serp', '/api/v1/maps', '/api/v1/ai', '/api/v1/email/verify'].includes(pathname))
+        if (options.dashboardEnabled === false && !['/mcp', '/healthz', '/api/v1/search', '/api/v1/fetch', '/api/v1/serp', '/api/v1/maps', '/api/v1/ai', '/api/v1/email/verify', '/api/v1/browse'].includes(pathname))
             return c.notFound();
         if (pathname === '/login' || pathname === '/healthz' || pathname.startsWith('/engine-logos/') || publicFiles.has(pathname))
             return next();

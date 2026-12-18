@@ -1,0 +1,28 @@
+{
+ "content": {
+  "markdown": "<iframe src=\"https://geo.captcha-delivery.com/interstitial/?initialCid=REDACTED&#38;hash=REDACTED&#38;cid=REDACTED&#38;referer=https%3A%2F%2Fwww.g2.com%2Fproducts%2Fsearlo%2Freviews&#38;s=48636&#38;e=REDACTED&#38;b=REDACTED&#38;dm=cd\" sandbox=\"allow-scripts allow-same-origin allow-forms\" allow=\"accelerometer; gyroscope; magnetometer\" title=\"DataDome Device Check\" width=\"100%\" height=\"100%\" frameborder=\"0\"></iframe>"
+ },
+ "metadata": {
+  "statusCode": 200,
+  "title": "g2.com",
+  "language": "en",
+  "urlSource": "https://www.g2.com/products/searlo/reviews",
+  "timestamp": "2026-12-18T21:15:00.000Z",
+  "description": "",
+  "keywords": "",
+  "author": "",
+  "ogTitle": "",
+  "ogDescription": "",
+  "ogImage": "",
+  "ogUrl": "",
+  "ogSiteName": "",
+  "articleAuthor": "",
+  "publishedTime": "",
+  "modifiedTime": "",
+  "jsonLd": []
+ },
+ "links": [],
+ "screenshot": {
+  "url": "https://images.steel.dev/v1/static/artifacts/REDACTED/00000000-0000-4000-8000-000000000000.png"
+ }
+}

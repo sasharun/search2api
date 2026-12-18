@@ -14,6 +14,7 @@ import { DUCKDUCKGO } from "./duckduckgo.js";
 import { EPOCHAL } from "./epochal.js";
 import { OCTEN } from "./octen.js";
 import { SEARLO } from "./searlo.js";
+import { STEEL } from "./steel.js";
 
 export const ADAPTERS: EngineAdapter[] = [
   KEENABLE,
@@ -31,6 +32,7 @@ export const ADAPTERS: EngineAdapter[] = [
   EPOCHAL,
   OCTEN,
   SEARLO,
+  STEEL,
 ];
 
 export const KNOWN_IDS = ADAPTERS.map((a) => a.meta.id);
@@ -51,6 +53,7 @@ export const SEARCH_ORDER = [
   "epochal",
   "octen",
   "searlo",
+  "steel",
 ];
 
 export const FETCH_ORDER = [
@@ -77,6 +80,8 @@ export const SERP_ORDER = [
 export const MAPS_ORDER = ["searlo", "serper"];
 export const AI_ORDER = ["searlo"];
 export const EMAIL_ORDER = ["searlo"];
+/** Browse (rendered page via a cloud browser). */
+export const BROWSE_ORDER = ["steel"];
 
 export const DEFAULT_ENABLED: Record<string, boolean> = {
   epochal: false,
@@ -94,6 +99,7 @@ export const DEFAULT_ENABLED: Record<string, boolean> = {
   "google-cse": false,
   duckduckgo: false,
   searlo: true,
+  steel: true,
 };
 
 export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
@@ -112,6 +118,7 @@ export const DEFAULT_SEARCH_ENABLED: Record<string, boolean> = {
   "google-cse": false,
   duckduckgo: false,
   searlo: false,
+  steel: false,
 };
 
 export const DEFAULT_FETCH_ENABLED: Record<string, boolean> = {
@@ -137,3 +144,4 @@ export const DEFAULT_SERP_ENABLED: Record<string, boolean> = {
 export const DEFAULT_MAPS_ENABLED: Record<string, boolean> = { searlo: true, serper: true };
 export const DEFAULT_AI_ENABLED: Record<string, boolean> = { searlo: true };
 export const DEFAULT_EMAIL_ENABLED: Record<string, boolean> = { searlo: true };
+export const DEFAULT_BROWSE_ENABLED: Record<string, boolean> = { steel: true };

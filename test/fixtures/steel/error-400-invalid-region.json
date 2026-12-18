@@ -1,0 +1,5 @@
+{
+ "error": "Bad Request",
+ "message": "Invalid region: us-west. Valid regions are us-east.",
+ "retryable": false
+}

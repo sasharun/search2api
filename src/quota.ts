@@ -57,5 +57,5 @@ export function remainingPct(quota: QuotaStatus): number | null {
 }
 
 export function totalCallsOf(u: EngineUsage): number {
-  return u.search + u.fetch + (u.serp ?? 0) + (u.maps ?? 0) + (u.ai ?? 0) + (u.email ?? 0);
+  return u.search + u.fetch + (u.serp ?? 0) + (u.maps ?? 0) + (u.ai ?? 0) + (u.email ?? 0) + (u.browse ?? 0);
 }

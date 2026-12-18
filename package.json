@@ -1,7 +1,7 @@
 {
   "name": "search2api",
   "version": "0.1.0",
-  "description": "Multi-provider web Search / Fetch / SERP / Maps / AI answer / email verification gateway: priority failover or round-robin across Keenable, Tavily, Exa, Firecrawl, Parallel, Serper, SerpApi, Apify, Jina, Google PSE, You.com, DuckDuckGo and Searlo, exposed as one REST API and an MCP server, with a local dashboard for key pools, routing and quotas.",
+  "description": "Multi-provider web Search / Fetch / SERP / Maps / AI answer / email verification / cloud-browser Browse gateway: priority failover or round-robin across Keenable, Tavily, Exa, Firecrawl, Parallel, Serper, SerpApi, Apify, Jina, Google PSE, You.com, DuckDuckGo, Searlo and Steel, exposed as one REST API and an MCP server, with a local dashboard for key pools, routing and quotas.",
   "type": "module",
   "license": "MIT",
   "author": {
@@ -45,6 +45,8 @@
     "google-maps",
     "ai-visibility",
     "email-verification",
+    "steel",
+    "cloud-browser",
     "search"
   ],
   "scripts": {
@@ -59,6 +61,7 @@
     "@hono/node-server": "^2.1.1",
     "@modelcontextprotocol/sdk": "^1.17.0",
     "hono": "^4.9.0",
+    "playwright-core": "^1.66.1",
     "undici": "^8.14.1",
     "zod": "^4.5.4"
   },

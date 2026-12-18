@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import type { AiOutcome, Capability, EmailOutcome, EngineAdapter, KeyEntry, MapsPlace, SearchItem, SerpOrganicItem, TestResult } from "../types.js";
+import type { AiOutcome, BrowseInput, Capability, EmailOutcome, EngineAdapter, KeyEntry, MapsPlace, SearchItem, SerpOrganicItem, TestResult } from "../types.js";
 import { makeKeyId, syncEngineKeys, type EngineConfig, type PolyConfig } from "../config.js";
 import type { HistoryEntry } from "../history.js";
 import type { StatusRow } from "../status.js";
@@ -124,6 +124,7 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
         mapsEnabled: e.mapsEnabled === true,
         aiEnabled: e.aiEnabled === true,
         emailEnabled: e.emailEnabled === true,
+        browseEnabled: e.browseEnabled === true,
         hasKey: enabledCount > 0,
         keyCount: keys.length,
         enabledKeyCount: enabledCount,
@@ -143,6 +144,7 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
     mapsOrder: cfg.mapsOrder ?? [],
     aiOrder: cfg.aiOrder ?? [],
     emailOrder: cfg.emailOrder ?? [],
+    browseOrder: cfg.browseOrder ?? [],
     aiPlatformOrder: cfg.aiPlatformOrder ?? {},
     aiPlatforms: [...new Set(adapters.flatMap((a) => a.meta.aiPlatforms ?? []))].map((id) => ({
       id,
@@ -162,6 +164,7 @@ function publicConfig(cfg: PolyConfig, adapters: EngineAdapter[]) {
       mapsTimeoutSec: cfg.settings.mapsTimeoutSec ?? 30,
       aiTimeoutSec: cfg.settings.aiTimeoutSec ?? 200,
       emailTimeoutSec: cfg.settings.emailTimeoutSec ?? 60,
+      browseTimeoutSec: cfg.settings.browseTimeoutSec ?? 90,
       aiPlatforms: cfg.settings.aiPlatforms ?? {},
       monthlyLimits: cfg.settings.monthlyLimits,
       dailyLimits: cfg.settings.dailyLimits ?? {},
@@ -176,7 +179,18 @@ function defaultTestArg(kind: Capability): string {
     case "maps": return "coffee";
     case "ai": return "gemini:What is the capital of France?";
     case "email": return "support@github.com";
+    case "browse": return "https://example.com";
     default: return "Python 3.13 release notes";
+  }
+}
+
+/** Proxy for the cloud browser itself (Steel session proxyUrl): http, https or socks5. */
+function browserProxyError(value: string): string | null {
+  try {
+    const u = new URL(value.trim());
+    return ["http:", "https:", "socks5:"].includes(u.protocol) ? null : `浏览器代理仅支持 http/https/socks5，收到: ${u.protocol}`;
+  } catch {
+    return "无效的浏览器代理地址（应为 http://user:pass@host:port）";
   }
 }
 
@@ -454,6 +468,39 @@ export function buildWebApp(deps: WebDeps) {
 
   app.get("/api/v1/ai/platforms", (c) => c.json({ ok: true, platforms: deps.router.aiPlatforms() }));
 
+  // Browse: rendered page through a cloud browser (Steel). format markdown|html|cleaned_html|readability|links|screenshot|pdf.
+  app.post("/api/v1/browse", async (c) => {
+    const body: any = await c.req.json().catch(() => null);
+    const url = typeof body?.url === "string" ? body.url.trim() : "";
+    if (!url) return c.json({ ok: false, code: "INVALID_INPUT", error: "url 不能为空" }, 400);
+    const started = Date.now();
+    const bool = (v: unknown) => v === true || v === "true" || v === 1;
+    try {
+      const res = await deps.router.browse(
+        {
+          url,
+          ...(typeof body?.format === "string" && body.format.trim() ? { format: body.format.trim().toLowerCase() } : {}),
+          ...(bool(body?.screenshot) ? { screenshot: true } : {}),
+          ...(bool(body?.pdf) ? { pdf: true } : {}),
+          ...(bool(body?.fullPage) ? { fullPage: true } : {}),
+          ...(bool(body?.useProxy) ? { useProxy: true } : {}),
+          ...(typeof body?.proxyUrl === "string" && body.proxyUrl.trim() ? { proxyUrl: body.proxyUrl.trim() } : {}),
+          ...(body?.delay ?? body?.waitFor ?? undefined) !== undefined ? { delay: body.delay ?? body.waitFor } : {},
+          ...(typeof body?.region === "string" && body.region.trim() ? { region: body.region } : {}),
+          ...(body?.timeout !== undefined ? { timeout: body.timeout } : {}),
+          ...(body?.maxChars !== undefined ? { maxChars: body.maxChars } : {}),
+          ...(bool(body?.includeLinks) ? { includeLinks: true } : {}),
+          ...(bool(body?.base64) ? { base64: true } : {}),
+        } as BrowseInput,
+        { onlyEngine: providerOf(body), signal: c.req.raw.signal },
+      );
+      const { engine, attempts, coalesced, ...rest } = res;
+      return c.json({ ok: true, engine, ...rest, ...(coalesced ? { coalesced } : {}), attempts, ms: Date.now() - started });
+    } catch (err) {
+      return routerFail(c, err, started, { url });
+    }
+  });
+
   // Email verification: {email} or {emails:[...]} (batch up to MAX_EMAIL_BATCH).
   app.post("/api/v1/email/verify", async (c) => {
     const body: any = await c.req.json().catch(() => null);
@@ -514,7 +561,7 @@ export function buildWebApp(deps: WebDeps) {
       next.serpOrder = [...new Set(so)];
     }
 
-    for (const [field, cap] of [["mapsOrder", "maps"], ["aiOrder", "ai"], ["emailOrder", "email"]] as const) {
+    for (const [field, cap] of [["mapsOrder", "maps"], ["aiOrder", "ai"], ["emailOrder", "email"], ["browseOrder", "browse"]] as const) {
       if (!Array.isArray(body[field])) continue;
       const capable = new Set(deps.adapters.filter((a) => a.meta.capabilities.includes(cap)).map((a) => a.meta.id));
       const list: string[] = body[field].filter((id: unknown): id is string => typeof id === "string" && capable.has(id));
@@ -558,13 +605,13 @@ export function buildWebApp(deps: WebDeps) {
       } else if (kind === "serp") {
         eng.serpEnabled = enabled;
         if (enabled) eng.enabled = true;
-      } else if (kind === "maps" || kind === "ai" || kind === "email") {
-        eng[`${kind}Enabled` as "mapsEnabled" | "aiEnabled" | "emailEnabled"] = enabled;
+      } else if (kind === "maps" || kind === "ai" || kind === "email" || kind === "browse") {
+        eng[`${kind}Enabled` as "mapsEnabled" | "aiEnabled" | "emailEnabled" | "browseEnabled"] = enabled;
         if (enabled) eng.enabled = true;
       } else {
         eng.enabled = enabled;
       }
-      if (!eng.searchEnabled && !eng.fetchEnabled && !eng.serpEnabled && !eng.mapsEnabled && !eng.aiEnabled && !eng.emailEnabled) {
+      if (!eng.searchEnabled && !eng.fetchEnabled && !eng.serpEnabled && !eng.mapsEnabled && !eng.aiEnabled && !eng.emailEnabled && !eng.browseEnabled) {
         eng.enabled = false;
       }
     }
@@ -579,6 +626,10 @@ export function buildWebApp(deps: WebDeps) {
         } catch (err) {
           return c.json({ error: (err as Error).message }, 400);
         }
+      }
+      if (key === "browserProxyUrl" && typeof value === "string" && value.trim()) {
+        const err = browserProxyError(value);
+        if (err) return c.json({ error: err }, 400);
       }
       eng.extra = { ...(eng.extra ?? {}) };
       if (value === null || (typeof value === "string" && !value.trim())) {
@@ -627,7 +678,7 @@ export function buildWebApp(deps: WebDeps) {
       for (const [k, v] of Object.entries(body.aiPlatforms)) if (/^[a-z0-9_-]{1,32}$/.test(k) && typeof v === "boolean") merged[k] = v;
       next.settings.aiPlatforms = merged;
     }
-    for (const field of ["searchTimeoutSec", "fetchTimeoutSec", "serpTimeoutSec", "mapsTimeoutSec", "aiTimeoutSec", "emailTimeoutSec"] as const) {
+    for (const field of ["searchTimeoutSec", "fetchTimeoutSec", "serpTimeoutSec", "mapsTimeoutSec", "aiTimeoutSec", "emailTimeoutSec", "browseTimeoutSec"] as const) {
       if (Object.hasOwn(body, field)) {
         const v = Number(body[field]);
         if (!Number.isInteger(v) || v < 5 || v > 300) {
@@ -737,6 +788,15 @@ export function buildWebApp(deps: WebDeps) {
         }
       }
     }
+    if (Object.hasOwn(body, "browserProxyUrl")) {
+      const v = typeof body.browserProxyUrl === "string" ? body.browserProxyUrl.trim() : "";
+      if (!v) delete entry.browserProxyUrl;
+      else {
+        const err = browserProxyError(v);
+        if (err) return c.json({ error: err }, 400);
+        entry.browserProxyUrl = v;
+      }
+    }
     if (Object.hasOwn(body, "aiDailyLimit")) {
       const v = body.aiDailyLimit;
       if (v === null || v === "" || v === 0 || v === "0") entry.aiDailyLimit = v === null || v === "" ? null : 0;
@@ -781,7 +841,7 @@ export function buildWebApp(deps: WebDeps) {
     const adapter = deps.adapters.find((a) => a.meta.id === engineId);
     if (!adapter) return c.json({ error: "未知平台" }, 404);
     const kind: Capability =
-      ["fetch", "serp", "maps", "ai", "email", "search"].includes(body?.kind)
+      ["fetch", "serp", "maps", "ai", "email", "browse", "search"].includes(body?.kind)
         ? body.kind
         : adapter.search
           ? "search"
@@ -789,7 +849,9 @@ export function buildWebApp(deps: WebDeps) {
             ? "serp"
             : adapter.maps
               ? "maps"
-              : "fetch";
+              : adapter.browse && !adapter.fetchUrl
+                ? "browse"
+                : "fetch";
     const arg = String(body?.arg ?? defaultTestArg(kind));
     const res = await deps.testEngine(engineId, kind, arg, c.req.raw.signal, keyId);
     return c.json(res);
@@ -865,6 +927,7 @@ export function buildWebApp(deps: WebDeps) {
           mapsEnabled: typeof e.mapsEnabled === "boolean" ? e.mapsEnabled : prev?.mapsEnabled,
           aiEnabled: typeof e.aiEnabled === "boolean" ? e.aiEnabled : prev?.aiEnabled,
           emailEnabled: typeof e.emailEnabled === "boolean" ? e.emailEnabled : prev?.emailEnabled,
+          browseEnabled: typeof e.browseEnabled === "boolean" ? e.browseEnabled : prev?.browseEnabled,
           apiKey:
             e.apiKey === null
               ? undefined
@@ -945,6 +1008,7 @@ export function buildWebApp(deps: WebDeps) {
       mapsOrder: cfg.mapsOrder,
       aiOrder: cfg.aiOrder,
       emailOrder: cfg.emailOrder,
+      browseOrder: cfg.browseOrder,
       ...(cfg.aiPlatformOrder ? { aiPlatformOrder: cfg.aiPlatformOrder } : {}),
       settings,
     });
@@ -982,7 +1046,7 @@ export function buildWebApp(deps: WebDeps) {
   app.post("/api/test", async (c) => {
     const body: any = await c.req.json().catch(() => null);
     const id = body?.id;
-    const kind: Capability = ["fetch", "serp", "maps", "ai", "email"].includes(body?.kind) ? body.kind : "search";
+    const kind: Capability = ["fetch", "serp", "maps", "ai", "email", "browse"].includes(body?.kind) ? body.kind : "search";
     if (typeof id !== "string" || !deps.adapters.some((a) => a.meta.id === id)) {
       return c.json({ error: "未知引擎" }, 400);
     }

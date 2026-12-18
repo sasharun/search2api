@@ -21,9 +21,11 @@ import {
   DEFAULT_MAPS_ENABLED,
   DEFAULT_AI_ENABLED,
   DEFAULT_EMAIL_ENABLED,
+  DEFAULT_BROWSE_ENABLED,
   MAPS_ORDER,
   AI_ORDER,
   EMAIL_ORDER,
+  BROWSE_ORDER,
   KNOWN_IDS,
 } from "./engines/index.js";
 import { UsageStore } from "./usage.js";
@@ -140,6 +142,7 @@ async function main(): Promise<void> {
     mapsOrder: MAPS_ORDER,
     aiOrder: AI_ORDER,
     emailOrder: EMAIL_ORDER,
+    browseOrder: BROWSE_ORDER,
     defaultEnabled: DEFAULT_ENABLED,
     defaultSearchEnabled: DEFAULT_SEARCH_ENABLED,
     defaultFetchEnabled: DEFAULT_FETCH_ENABLED,
@@ -147,6 +150,7 @@ async function main(): Promise<void> {
     defaultMapsEnabled: DEFAULT_MAPS_ENABLED,
     defaultAiEnabled: DEFAULT_AI_ENABLED,
     defaultEmailEnabled: DEFAULT_EMAIL_ENABLED,
+    defaultBrowseEnabled: DEFAULT_BROWSE_ENABLED,
     requiredKeyIds: ADAPTERS.filter((a) => a.meta.keyless === "no").map((a) => a.meta.id),
   };
   let cfg = store.load(defaults);
@@ -178,6 +182,7 @@ async function main(): Promise<void> {
     if (kind === "maps" && !adapter.maps) return { ok: false, ms: 0, error: "该引擎不支持 Maps" };
     if (kind === "ai" && !adapter.aiAnswer) return { ok: false, ms: 0, error: "该引擎不支持 AI 答案" };
     if (kind === "email" && !adapter.verifyEmail) return { ok: false, ms: 0, error: "该引擎不支持邮箱验证" };
+    if (kind === "browse" && !adapter.browse) return { ok: false, ms: 0, error: "该引擎不支持 Browse" };
     const start = Date.now();
     try {
       if (kind === "maps") {
@@ -199,6 +204,10 @@ async function main(): Promise<void> {
       if (kind === "email") {
         const out = await router.verifyEmail({ email: arg || "support@github.com" }, { onlyEngine: id, onlyKeyId: keyId, signal });
         return { ok: true, ms: Date.now() - start, count: 1, preview: `${out.email}: ${out.status}${out.score != null ? ` (score ${out.score})` : ""}${out.reason ? ` — ${out.reason}` : ""}` };
+      }
+      if (kind === "browse") {
+        const out = await router.browse({ url: arg || "https://example.com", format: "markdown", maxChars: 2000 }, { onlyEngine: id, onlyKeyId: keyId, signal });
+        return { ok: true, ms: Date.now() - start, chars: out.contentChars, count: out.linksCount, preview: `${out.statusCode ?? ""} ${out.title ?? ""} — ${out.finalUrl ?? out.url}\n${out.content.slice(0, 400)}` };
       }
       if (kind === "search") {
         const out = await router.search({ query: arg || "Python 3.13 release notes", numResults: 3 }, { onlyEngine: id, onlyKeyId: keyId, signal });
@@ -303,7 +312,7 @@ async function main(): Promise<void> {
 
   if (args.http) {
     console.error(
-      `[search2api] v${VERSION} — REST: http://${host}:${port}/api/v1/{search,fetch,serp,maps,ai,email/verify} | MCP: http://${host}:${port}/mcp` +
+      `[search2api] v${VERSION} — REST: http://${host}:${port}/api/v1/{search,fetch,serp,maps,ai,email/verify,browse} | MCP: http://${host}:${port}/mcp` +
         (token ? " (Bearer token required)" : ""),
     );
   } else {
