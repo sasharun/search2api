@@ -66,7 +66,11 @@ search2api 在本地起一个网关，把多家服务商统一成六种能力，
 | DuckDuckGo HTML | ✅ | | | | | | ✅ |
 | [Searlo](https://searlo.tech) | ✅ | | ✅ | ✅ | ✅ ChatGPT / Copilot / Gemini | ✅ | |
 
-> Searlo 计费（credits）：Search / SERP / Maps 1，AI 答案 Gemini 4、ChatGPT / Copilot 8（每次约 15-60 秒），邮箱验证 5（unknown 不计费）；注册送 3000 credits，未充值账户 AI 答案每天最多 20 次（00:00 UTC 重置）。Serper Maps 每次 3 credits。Searlo 默认只开 Maps / AI / 邮箱三条路由，Search / SERP 需要在「路由编排」里手动打开。
+> Searlo 计费（credits）：Search / Maps 1；SERP 走 `/search/web`，10 条以内 1、11-100 条单次 10（11-90 条改为按 10 条一页分页，每页 1，更便宜），`rich:true` 走 `/serp` 完整结果页每页 3（AI Overview 需渲染时 8）；AI 答案 Gemini 4、ChatGPT / Copilot 8（每次约 15-60 秒，Gemini 偶尔约 120 秒），邮箱验证 5（unknown 不计费）；注册送 3000 credits。Serper Maps 每次 3 credits。Searlo 默认只开 Maps / AI / 邮箱三条路由，Search / SERP 需要在「路由编排」里手动打开。
+>
+> **Searlo AI 每日额度**：未充值账户每个 UTC 日最多 20 次 AI 答案（三个引擎合计，按账户计，网页上手动测试也算），Searlo 没有查询接口，所以 search2api 按 Key 本地计数（配置目录 `searlo-state.json`，重启不丢）。可在 Key 上设 `aiDailyLimit`（管理台「编辑 Key」，或 `PATCH /api/keys/searlo/<keyId> {"aiDailyLimit": 0}`；0 = 不限，适合已充值账户）。到上限的 Key 会被跳过，全部用完时 Searlo AI 被跳过（有其他 AI 引擎就兜底），否则返回 429 `QUOTA_EXHAUSTED` 和 `resetAt`（下一个 00:00 UTC）。Searlo 返回带 used/limit/resetAt 的 429 时会同步计数并让这把 Key 的 AI 冷却到 resetAt（不影响它的 SERP / Maps）；429 `AT_CAPACITY` 只按 Retry-After 冷却该平台。perplexity / aimode / grok 已被 Searlo 关闭（403），不提供。
+>
+> **AI 超时与计费**：Searlo 客户端超时默认 ChatGPT / Copilot 180 秒、Gemini 150 秒（引擎附加字段 `aiTimeoutSec` 可改，如 `200` 或 `chatgpt=200,gemini=160`），AI 路由总超时默认 200 秒。客户端超时**不会**取消 Searlo 那边的生成，照样计费，所以超时后不重试、不换 Key、不换引擎，返回 `maybeCharged: true`。经 Cloudflare 的公网域名大约 100 秒就会断开请求，长 AI 调用请直接走源站 / 本机 `127.0.0.1:6277` 或 MCP。
 
 > “免 Key 可用”指服务商提供按 IP 限额的匿名访问，额度和稳定性以各家官方为准，详见 [docs/provider-access.md](docs/provider-access.md)。
 
@@ -121,8 +125,13 @@ curl -s http://127.0.0.1:6277/api/v1/serp -H "Content-Type: application/json" \
 curl -s http://127.0.0.1:6277/api/v1/maps -H "Content-Type: application/json" \
   -d '{"query":"coffee","ll":"@37.3382,-121.8863,13z","gl":"us","hl":"en","num":10}'
 
-# AI 答案（platform: chatgpt | copilot | gemini；约 15-60 秒，默认超时 120 秒）
-curl -s --max-time 130 http://127.0.0.1:6277/api/v1/ai -H "Content-Type: application/json" \
+# SERP，Serper 风格参数：tbs 时间过滤、location（国家，或城市——城市级会跳过只支持国家的 Searlo），rich 完整结果页
+curl -s http://127.0.0.1:6277/api/v1/serp -H "Content-Type: application/json" \
+  -d '{"query":"cnc machining service","gl":"us","num":10,"tbs":"qdr:w","location":"United States"}'
+
+# AI 答案（platform: chatgpt | copilot | gemini；约 15-60 秒，Gemini 偶尔约 120 秒；总超时默认 200 秒）
+# fresh:true 跳过 Searlo 约 1 小时的答案缓存（照常计费）；retryIncomplete:true 答案疑似被截断时用 fresh 重跑一次（再计费一次）
+curl -s --max-time 210 http://127.0.0.1:6277/api/v1/ai -H "Content-Type: application/json" \
   -d '{"query":"best crm for startups","platform":"chatgpt","gl":"us","hl":"en"}'
 
 # 邮箱验证（单个 email，或 emails 数组批量，最多 25 个）
@@ -134,9 +143,11 @@ curl -s http://127.0.0.1:6277/api/v1/email/verify -H "Content-Type: application/
 - Search 还支持 `timeRange`（`day`/`week`/`month`/`year`）或 `startDate` / `endDate`（`YYYY-MM-DD`）。
 - 返回统一包含 `ok`、`engine`、结构化结果、现成的 `markdown` 和 `attempts`。
 - Maps 返回 `places[]`：`position, title, address, lat, lng, rating, reviews, category, phone, website, placeId, cid, hours, openNow, openState, businessStatus`。
-- AI 答案返回 `answer, answerMarkdown, citations[{url,title,domain}], platform, model, related, complete`；`GET /api/v1/ai/platforms` 列出平台及其开关。
+- SERP 额外参数：`tbs`（`qdr:h/d/w/m/y`，可带数字如 `qdr:d3`；Searlo 网页搜索映射为 `dateRestrict`，按小时会放宽到天，不支持的部分丢弃并在 `warnings` 里说明）、`location`、`rich`（Searlo `/serp`：`places` 本地包、`peopleAlsoAsk`、`knowledgeGraph`、`relatedSearches`、`aiOverview{text,references[]}`、`answerBox`（Searlo 没有，恒为 null））、`creditsDeducted`。被跳过的引擎会以 `ok:false, ms:0` 出现在 `attempts` 里，不产生调用。
+- AI 答案返回 `answer, answerMarkdown, citations[{url,title,domain,snippet?,date?}]`（URL 原样保留，含 `utm_source`）、`sources, related, platform, model, complete, cached, creditsDeducted, upstreamCoalesced, quota{usedToday,dailyLimit,resetAt}`；疑似被截断（Searlo `complete=false`，或结尾是 “Searching the web”、句子没写完、说有五项只列了两项）时 `complete:false, truncated:true, truncatedReason`。`GET /api/v1/ai/platforms` 列出平台及其开关。
+- Searlo 余额优先取最近一次调用的响应头 `X-Credits-Remaining`（`/credit/balance` 会滞后），管理台 Key 列表同时显示 AI 今日用量 / 上限 / 重置时间。
 - 邮箱验证返回 `email, status (valid|invalid|catch_all|unknown|error), rawStatus, score, reason, disposable, roleAccount, catchAll, freeProvider, mxFound, smtpCheck, provider, didYouMean`；批量返回 `results[]` 和 `summary`。
-- 超时：Search 20s、Fetch 45s、SERP 90s、Maps 30s、AI 120s、Email 60s（「路由编排」可改，5-300 秒）。AI 的失败（如 429 满载）只冷却该平台，不影响同一引擎的 Maps / 邮箱路由。
+- 超时：Search 20s、Fetch 45s、SERP 90s、Maps 30s、AI 200s、Email 60s（「路由编排」可改，5-300 秒）。AI 的失败（如 429 满载）只冷却该平台，不影响同一引擎的 Maps / 邮箱路由。
 - 部署了 Token 时加上 `-H "Authorization: Bearer <TOKEN>"`。
 
 ### Skill（Claude Code / Codex / OpenCode）
@@ -249,8 +260,9 @@ search2api 基于 Robin Bially 的 [search-rotation](https://github.com/robin-bi
 | Route | REST | MCP tool | Default timeout |
 |---|---|---|---|
 | Maps | `POST /api/v1/maps {query, ll?, location?, gl, hl, num, page}` → `places[]` | `search_maps` | 30 s |
-| AI answers | `POST /api/v1/ai {query, platform, gl, hl}` → `answer, answerMarkdown, citations[], platform, model` | `ai_answer` | 120 s |
+| AI answers | `POST /api/v1/ai {query, platform, gl, hl, fresh?, retryIncomplete?}` → `answer, answerMarkdown, citations[], sources, platform, model, complete, truncated?, cached, creditsDeducted, quota` | `ai_answer` | 200 s |
 | Email | `POST /api/v1/email/verify {email}` or `{emails:[…≤25]}` → `status, score, reason, disposable, roleAccount, catchAll, mxFound, provider` | `verify_email` | 60 s |
+- **Searlo specifics**: free accounts get 20 AI answers per UTC day (all engines, per account); search2api counts them locally per key (`aiDailyLimit`, 0 = unlimited), skips exhausted keys and returns 429 `QUOTA_EXHAUSTED` with `resetAt` when none is left. AI client timeouts default to 180 s (ChatGPT / Copilot) and 150 s (Gemini); a timed-out answer is still billed upstream, so it is never retried and the error carries `maybeCharged: true`. Cloudflare cuts proxied requests at ~100 s: call long AI answers on the origin / `127.0.0.1:6277` or via MCP. SERP accepts Serper-style `tbs` (`qdr:…` → `dateRestrict`), `location` (city/state skips Searlo, which is country-only) and `rich: true` (full `/serp`: local pack, People Also Ask, knowledge graph, related searches, AI Overview).
 - A simple **monitor** page: request volume, success rate, latency (P50/P95), per-route and per-engine health, recent failures.
 - Binds to `127.0.0.1` by default; any non-loopback bind requires a bearer token (`--token` / `SEARCH2API_TOKEN`).
 
