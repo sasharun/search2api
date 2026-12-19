@@ -163,6 +163,7 @@ test("falls through to the next pool on country mismatch / proxy error, never re
   const st = svc.stats("pool");
   assert.equal(st.pools[0].vendor, "nyxon-budget");
   assert.equal(st.pools[0].priority, 1);
+  assert.deepEqual(svc.pools().map((p) => svc.poolView({ ...p }).priority), [1, 2, 3], "poolView finds the position by id, not object identity");
 });
 
 test("IP-level failure (datacenter IP) retries a fresh session on the same pool before moving on", async () => {

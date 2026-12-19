@@ -210,7 +210,7 @@ export class ProxyService {
       passTemplate: p.passTemplate ?? getVendor(p.vendor).passTemplate ?? null,
       caps,
       enabled: p.enabled,
-      priority: orderPools(this.pools()).indexOf(p) + 1,
+      priority: orderPools(this.pools()).findIndex((x) => x.id === p.id) + 1 || null,
       weight: p.weight,
       countries: p.countries ?? null,
       vendorApiKey: maskSecret(p.vendorApiKey) ?? null,
