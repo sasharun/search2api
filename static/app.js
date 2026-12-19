@@ -38,6 +38,7 @@ const state = {
   guideTab: "skill",
   guideToken: "",
   unauthorized: false,
+  proxy: { loaded: false, loading: false, pools: [], leases: [], stats: null, settings: null, relay: null, by: "pool", test: {} },
 };
 
 const PAGE_META = {
@@ -48,6 +49,7 @@ const PAGE_META = {
   "/chat": { title: "调试台", desc: "交互式测试自动链路或指定平台的 Search / Fetch / SERP / Maps / AI / Email / Browse" },
   "/history": { title: "请求历史", desc: "查看最近 200 条调用记录、耗时与降级详情" },
   "/research": { title: "选型调研", desc: "2026-12-14 实测汇总与免费联网搜索 API 对比库" },
+  "/proxy": { title: "代理池", desc: "住宅代理供应商池 · 按国家领取已自检的代理 · 流量与 IP 干净度统计" },
   "/guide": { title: "接入与设置", desc: "Skill 一键安装 · MCP 接入（Claude Code / Codex / OpenCode）· REST API" },
 };
 
@@ -228,6 +230,9 @@ function render() {
     } else {
       view.innerHTML = renderResearch();
     }
+  } else if (state.route === "/proxy") {
+    view.innerHTML = renderProxy();
+    if (!state.proxy.loaded && !state.proxy.loading) loadProxy();
   } else if (state.route === "/guide") view.innerHTML = renderGuide();
 }
 
@@ -1803,6 +1808,167 @@ async function runChatRequest(mode, provider, input) {
   }
 }
 
+
+/* ---------- 页面：代理池 ---------- */
+
+function fmtBytesPx(n) {
+  if (n == null) return "—";
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1e9) return `${(n / 1048576).toFixed(2)} MB`;
+  return `${(n / 1e9).toFixed(2)} GB`;
+}
+
+function pct(v) {
+  return v == null ? "—" : `${Math.round(v * 1000) / 10}%`;
+}
+
+async function loadProxy() {
+  const px = state.proxy;
+  px.loading = true;
+  try {
+    const [pools, leases, stats, settings] = await Promise.all([
+      api("/api/proxy/pools"),
+      api("/api/v1/proxy/leases?limit=50"),
+      api(`/api/v1/proxy/stats?by=${encodeURIComponent(px.by)}`),
+      api("/api/proxy/settings"),
+    ]);
+    px.pools = pools.pools || [];
+    px.leases = leases.leases || [];
+    px.stats = stats;
+    px.settings = settings.settings;
+    px.relay = settings.relay;
+    px.loaded = true;
+  } catch (err) {
+    if (err.message !== "unauthorized") toast("error", "代理池加载失败：" + err.message);
+  } finally {
+    px.loading = false;
+    if (state.route === "/proxy") $("#view").innerHTML = renderProxy();
+  }
+}
+
+function renderProxy() {
+  const px = state.proxy;
+  if (!px.loaded) return '<div class="card"><p class="muted" style="text-align:center;padding:30px 0">⏳ 正在加载代理池...</p></div>';
+  const relay = px.relay || {};
+  const host = px.settings?.publicHost || location.hostname;
+  const poolRows = px.pools.map((p) => {
+    const q = p.quota;
+    const quota = q
+      ? `<span class="pill ${q.exhausted ? "pill-err" : q.warn ? "pill-warn" : "pill-ok"}">${q.remainingGB} / ${q.baselineRemainingGB} GB${q.estimate ? " 估" : ""}</span>`
+      : '<span class="muted">未设</span>';
+    const t = px.test[p.id];
+    const testOut = t ? `<div class="muted" style="font-size:12px;margin-top:4px">${t.loading ? "测试中..." : esc(t.text)}</div>` : "";
+    return `<tr>
+      <td><label class="switch"><input type="checkbox" data-act="px-toggle" data-id="${esc(p.id)}" ${p.enabled ? "checked" : ""}><span class="slider"></span></label></td>
+      <td><b>${esc(p.label || p.id)}</b><div class="muted" style="font-size:12px">${esc(p.vendorLabel)} · ${esc(p.type)} · ${esc(p.protocol)}://${esc(p.host)}:${p.port} · ${esc(p.baseUser || "")}</div>${testOut}</td>
+      <td>${p.caps.sticky ? `粘性 ≤${p.caps.maxStickyMinutes}m` : ""}${p.caps.sticky && p.caps.rotating ? " / " : ""}${p.caps.rotating ? "轮换" : ""}</td>
+      <td>${quota}</td>
+      <td>${fmtBytesPx(p.traffic.up + p.traffic.down)} <span class="muted">+检 ${fmtBytesPx(p.traffic.checkBytes)}</span><div class="muted" style="font-size:12px">${p.traffic.conns} 连接 · ${p.traffic.connErrors} 错</div></td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-sm" data-act="px-test" data-id="${esc(p.id)}">测</button>
+        <button class="btn btn-sm" data-act="px-quota" data-id="${esc(p.id)}">余量</button>
+        <button class="btn btn-sm" data-act="px-label" data-id="${esc(p.id)}">备注</button>
+        <button class="btn btn-sm" data-act="px-del" data-id="${esc(p.id)}">删</button>
+      </td></tr>`;
+  }).join("");
+  const st = px.stats || { groups: [] };
+  const statRows = st.groups.map((g) => `<tr>
+      <td>${esc(g.label || g.key)}</td><td>${g.leases} <span class="muted">(${g.active} 活跃 / ${g.dead} 失效)</span></td>
+      <td>${pct(g.checkPassRate)} <span class="muted">${g.checkPass}/${g.checks}</span></td>
+      <td>${g.uniqueIps} <span class="muted">重复 ${pct(g.duplicateIpRate)}</span></td>
+      <td>${g.reports ? `${pct(g.reportFailRate)} <span class="muted">(${g.reports})</span>` : "—"}</td>
+      <td>${fmtBytesPx(g.bytesUp)} ↑ / ${fmtBytesPx(g.bytesDown)} ↓</td>
+      <td>${g.avgCheckLatencyMs != null ? g.avgCheckLatencyMs + " ms" : "—"}</td>
+      <td class="muted" style="font-size:12px">${esc(Object.entries(g.failReasons || {}).map(([k, v]) => `${k} ×${v}`).join("; ") || "—")}</td></tr>`).join("");
+  const byTabs = [["pool", "按池"], ["vendor", "按供应商"], ["country", "按国家"]]
+    .map(([id, label]) => `<button class="tab-btn ${px.by === id ? "active" : ""}" data-act="px-by" data-by="${id}">${label}</button>`).join("");
+  const leaseRows = px.leases.slice(0, 50).map((l) => `<tr>
+      <td><code>${esc(l.id)}</code></td><td><span class="pill ${l.status === "active" ? "pill-ok" : l.status === "dead" ? "pill-err" : "pill-muted"}">${esc(l.status)}</span></td>
+      <td>${esc(l.vendor)}</td><td>${esc((l.country || "any").toUpperCase())}${l.sticky ? " · 粘性" : " · 轮换"}</td>
+      <td>${esc(l.exitIp || "—")} <span class="muted" style="font-size:12px">${esc(l.city || "")} ${esc(l.isp || "")}</span></td>
+      <td>${fmtBytesPx(l.bytesUp + l.bytesDown)} <span class="muted">${l.conns} 连接</span></td>
+      <td>${l.report ? (l.report.ok ? "✓" : `✗ ${esc(l.report.reason || "")}`) : "—"}</td>
+      <td class="muted" style="font-size:12px">${esc(fmtTime(l.createdAt))}</td></tr>`).join("");
+  return `
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head"><div><h2 class="card-title">中继网关</h2>
+        <p class="muted" style="margin:4px 0 0">${relay.listening ? `✅ 正在监听 ${esc(relay.host)}:${relay.port}（同一端口支持 HTTP 代理与 SOCKS5）` : `⚠️ 未运行${relay.error ? "：" + esc(relay.error) : "（添加代理池后重启服务即启动）"}`} · 对外地址 <code>${esc(host)}:${px.settings?.relayPort ?? ""}</code></p></div>
+        <button class="btn btn-sm" data-act="px-refresh">⟳ 刷新</button></div>
+      <p class="muted" style="font-size:13px">Agent 领取：<code>POST /api/v1/proxy/lease {"country":"us","sticky":true,"minutes":30}</code> → 返回 <code>proxyUrl</code>，出口 IP 已自检；不好用就 <code>POST /api/v1/proxy/lease/:id/report {"ok":false}</code> 再领一个。</p>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head"><div><h2 class="card-title">代理池 <span class="pill pill-muted">${px.pools.length}</span></h2></div></div>
+      ${px.pools.length ? `<div class="table-wrap"><table><thead><tr><th>启用</th><th>池</th><th>能力</th><th>剩余流量</th><th>已用流量</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>` : '<p class="muted">还没有代理池，在下面粘贴添加。</p>'}
+      <div style="margin-top:14px">
+        <textarea id="px-lines" rows="4" style="width:100%;font-family:monospace" placeholder="每行一个：host:port:user:pass（按主机自动识别供应商：rainproxy / nyxon / serpproxies / loopway，其他按 generic）"></textarea>
+        <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
+          <input id="px-label" placeholder="备注（可选）" style="max-width:180px">
+          <input id="px-template" placeholder="用户名模板（generic 可选），如 {base}-country-{cc}[-session-{sid}-ttl-{ttlSec}]" style="flex:1;min-width:260px">
+          <button class="btn btn-primary btn-sm" data-act="px-add">添加</button>
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <div class="card-head"><div><h2 class="card-title">干净度与流量统计</h2></div><div class="mon-tabs">${byTabs}</div></div>
+      ${st.groups.length ? `<div class="table-wrap"><table><thead><tr><th>分组</th><th>租约</th><th>自检通过率</th><th>独立 IP</th><th>上报失败率</th><th>中继流量</th><th>自检延迟</th><th>失败原因</th></tr></thead><tbody>${statRows}</tbody></table></div>` : '<p class="muted">暂无数据</p>'}
+      <p class="muted" style="font-size:12px;margin-top:8px">坏 IP 名单：${st.badIps ?? 0} 个（上报失败后默认屏蔽 24 小时）</p>
+    </div>
+    <div class="card">
+      <div class="card-head"><div><h2 class="card-title">最近租约</h2></div></div>
+      ${leaseRows ? `<div class="table-wrap"><table><thead><tr><th>ID</th><th>状态</th><th>供应商</th><th>国家</th><th>出口 IP</th><th>流量</th><th>上报</th><th>时间</th></tr></thead><tbody>${leaseRows}</tbody></table></div>` : '<p class="muted">暂无租约</p>'}
+    </div>`;
+}
+
+async function proxyAction(act, el) {
+  const px = state.proxy;
+  const id = el.dataset.id;
+  if (act === "px-refresh") return loadProxy();
+  if (act === "px-by") { px.by = el.dataset.by; return loadProxy(); }
+  if (act === "px-add") {
+    const lines = $("#px-lines").value;
+    if (!lines.trim()) return toast("error", "请先粘贴代理行");
+    const body = { lines };
+    if ($("#px-label").value.trim()) body.label = $("#px-label").value.trim();
+    if ($("#px-template").value.trim()) body.userTemplate = $("#px-template").value.trim();
+    const r = await api("/api/proxy/pools", { method: "POST", body });
+    toast(r.errors?.length ? "error" : "ok", `已添加 ${r.added.length} 个${r.duplicates.length ? `，重复 ${r.duplicates.length}` : ""}${r.errors.length ? `，错误：${r.errors.join("; ")}` : ""}`);
+    return loadProxy();
+  }
+  if (act === "px-del") {
+    if (!confirm("确认删除这个代理池吗？")) return;
+    await api(`/api/proxy/pools/${encodeURIComponent(id)}`, { method: "DELETE" });
+    return loadProxy();
+  }
+  if (act === "px-label") {
+    const label = prompt("备注名称（留空清除）", px.pools.find((p) => p.id === id)?.label || "");
+    if (label === null) return;
+    await api(`/api/proxy/pools/${encodeURIComponent(id)}`, { method: "PATCH", body: { label } });
+    return loadProxy();
+  }
+  if (act === "px-quota") {
+    const cur = px.pools.find((p) => p.id === id)?.quota;
+    const v = prompt("当前剩余流量（GB，按供应商后台读数；留空清除）", cur ? String(cur.remainingGB) : "");
+    if (v === null) return;
+    const body = v.trim() === "" ? { clear: true } : { baselineRemainingGB: Number(v), estimate: confirm("这是估计值吗？（确定=估计，取消=精确读数）") };
+    await api(`/api/proxy/pools/${encodeURIComponent(id)}/quota`, { method: "PUT", body });
+    return loadProxy();
+  }
+  if (act === "px-test") {
+    const country = prompt("测试国家（两位代码，留空=不限）", "us");
+    if (country === null) return;
+    px.test[id] = { loading: true };
+    $("#view").innerHTML = renderProxy();
+    try {
+      const r = await api(`/api/proxy/pools/${encodeURIComponent(id)}/test`, { method: "POST", body: country.trim() ? { country: country.trim() } : {} });
+      px.test[id] = { text: r.ok ? `✓ ${r.exitIp} ${String(r.country || "").toUpperCase()} ${r.city || ""} · ${r.isp || ""} · ${r.checks.latencyMs} ms · ${fmtBytesPx(r.bytes)}${r.checks.hosting ? " · 机房IP" : ""}` : `✗ ${r.reason}` };
+    } catch (err) {
+      px.test[id] = { text: "✗ " + err.message };
+    }
+    return loadProxy();
+  }
+}
+
 document.addEventListener("click", async (ev) => {
   const actEl = ev.target.closest("[data-act]");
   if (!actEl) {
@@ -1812,6 +1978,10 @@ document.addEventListener("click", async (ev) => {
   const act = actEl.dataset.act;
 
   if (act === "close-modal") { closeModal(); return; }
+  if (act.startsWith("px-") && act !== "px-toggle") {
+    try { await proxyAction(act, actEl); } catch (err) { if (err.message !== "unauthorized") toast("error", err.message); }
+    return;
+  }
 
   if (act === "goto-keys") {
     state.activeKeyPlatform = actEl.dataset.id;
@@ -2081,6 +2251,14 @@ document.addEventListener("click", async (ev) => {
 
 document.addEventListener("change", async (ev) => {
   const el = ev.target;
+  if (el.dataset && el.dataset.act === "px-toggle") {
+    try {
+      await api(`/api/proxy/pools/${encodeURIComponent(el.dataset.id)}`, { method: "PATCH", body: { enabled: el.checked } });
+      toast("ok", el.checked ? "已启用" : "已停用");
+    } catch (err) { toast("error", err.message); }
+    loadProxy();
+    return;
+  }
   if (el.id === "chat-provider") {
     state.chat.provider = el.value;
     return;

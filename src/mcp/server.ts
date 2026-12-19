@@ -8,6 +8,7 @@ import { applyEngineConfigPatch, engineRotationSummary } from "./engine-config.j
 import { dateSchema, timeRangeSchema, describeSearchTime } from "../search-time.js";
 import { VERSION } from "../version.js";
 import { readFileSync } from "node:fs";
+import { ProxyError, type ProxyService } from "../proxy/service.js";
 
 // Inline packaged icons: clients need no dashboard connection or external image host.
 const icons = (["light", "dark"] as const).map(theme => ({
@@ -29,6 +30,8 @@ export interface McpDeps {
   /** Vollständige lokale Konfiguration inklusive Keys; nur für die Engine-Konfiguration. */
   getConfig(): PolyConfig;
   saveConfig(config: PolyConfig): void;
+  /** Residential proxy leases (get_proxy / report_proxy); tools are registered only when present. */
+  proxy?: ProxyService;
 }
 
 async function withRouterDiagnostics<T>(operation: Promise<T>): Promise<T> {
@@ -407,6 +410,70 @@ export function buildMcpServer(deps: McpDeps): McpServer {
       };
     },
   );
+
+  const proxy = deps.proxy;
+  if (proxy) {
+    server.registerTool(
+      "get_proxy",
+      {
+        title: "Get Residential Proxy",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+        description:
+          "Lease a ready-to-use residential proxy for a country. The server picks a vendor pool, opens a fresh upstream session and self-checks the exit IP before answering (country matches, IP not on the bad list, not a datacenter IP, optional target probe), retrying with new sessions and other pools. Returns proxyUrl (HTTP proxy) and socks5Url on this server's relay with lease credentials, plus exitIp, city, ISP, expiry and check results. Sticky (default, 30 min) keeps one IP for the lease; sticky=false gives a rotating pool where every connection may exit from a new IP. If the proxy misbehaves, call report_proxy with ok=false and lease a new one; nothing else is needed.",
+        inputSchema: {
+          country: z.string().optional().describe("2-letter ISO country code, e.g. us, de, gb (uk accepted). Omit for any country."),
+          type: z.enum(["residential", "mobile", "datacenter", "isp", "any"]).optional().describe("Pool type (default residential; mobile is pricier, ask only when needed)."),
+          sticky: z.boolean().optional().describe("Keep the same exit IP for the lease (default true). false = rotating IP per connection."),
+          minutes: z.number().int().min(1).max(1440).optional().describe("Sticky lease length in minutes (default 30; capped by the vendor, usually 30)."),
+          protocol: z.enum(["http", "socks5"]).optional().describe("Which URL to put first in proxyUrl (both are always returned)."),
+          target: z.string().optional().describe("Optional URL or domain to probe through the proxy before handing it out (costs a little traffic)."),
+          pool: z.string().optional().describe("Force a pool id or label."),
+          vendor: z.string().optional().describe("Force a vendor id (rainproxy, nyxon-budget, serpproxies-udp, loopway-udp, loopway-private, kookeey, ...)."),
+          exclude: z.array(z.string()).optional().describe("Exit IPs not to accept."),
+        },
+      },
+      async (args) => {
+        try {
+          const r = await proxy.lease({ ...args, protocol: args.protocol ?? "http" });
+          const text = [
+            `proxyUrl: ${r.proxyUrl}`,
+            `socks5Url: ${r.socks5Url}`,
+            `leaseId: ${r.leaseId} (sticky=${r.sticky}, expires ${r.expiresAt})`,
+            `exit: ${r.exitIp ?? "?"} ${r.country ?? ""} ${r.city ?? ""} — ${r.isp ?? ""} via ${r.vendor}`,
+          ].join("\n");
+          return { structuredContent: r, content: [{ type: "text", text }] };
+        } catch (e) {
+          const pe = e instanceof ProxyError ? e : null;
+          const detail = pe?.attempts.length ? "\n" + pe.attempts.map((a) => `${a.vendor}/${a.poolId}: ${a.reason}${a.exitIp ? ` (${a.exitIp})` : ""}`).join("\n") : "";
+          return { isError: true, content: [{ type: "text", text: `${(e as Error).message}${detail}` }] };
+        }
+      },
+    );
+
+    server.registerTool(
+      "report_proxy",
+      {
+        title: "Report Proxy Outcome",
+        annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+        description:
+          "Tell the server how a leased proxy worked. ok=false marks the exit IP bad (for the target domain when given, otherwise everywhere) for 24 h and ends a sticky lease, so the next get_proxy avoids it; ok=true records a success for the per-vendor cleanliness stats.",
+        inputSchema: {
+          leaseId: z.string().describe("leaseId returned by get_proxy"),
+          ok: z.boolean().describe("true = worked, false = blocked / captcha / failed"),
+          reason: z.string().optional().describe("Short reason, e.g. 'captcha', '403', 'timeout'"),
+          target: z.string().optional().describe("URL or domain the outcome applies to"),
+        },
+      },
+      async ({ leaseId, ok, reason, target }) => {
+        try {
+          const r = proxy.report(leaseId, { ok, reason, target });
+          return { structuredContent: r, content: [{ type: "text", text: `Recorded ${ok ? "success" : "failure"} for lease ${leaseId} (status ${r.status}${r.markedBad ? `, exit IP marked bad for ${r.scope}` : ""}).` }] };
+        } catch (e) {
+          return { isError: true, content: [{ type: "text", text: (e as Error).message }] };
+        }
+      },
+    );
+  }
 
   return server;
 }

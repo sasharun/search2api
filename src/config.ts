@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { KeyEntry } from "./types.js";
+import { normalizePools, normalizeProxySettings, type ProxyPool, type ProxySettings } from "./proxy/config.js";
 
 export type RoutingMode = "priority" | "round-robin";
 
@@ -58,6 +59,10 @@ export interface PolyConfig {
   /** Optional per-platform AI engine order; a platform without an entry uses aiOrder. */
   aiPlatformOrder?: Record<string, string[]>;
   settings: Settings;
+  /** Residential proxy pools for the lease API / relay (passwords stay server-side). */
+  proxyPools?: ProxyPool[];
+  /** Relay gateway + lease defaults. */
+  proxy?: ProxySettings;
 }
 
 export function configDir(): string {
@@ -258,6 +263,8 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
   for (const [k, v] of Object.entries(rawLimits)) {
     if (typeof v === "number" && Number.isFinite(v) && v >= 0) monthlyLimits[k] = v;
   }
+  const proxyPools = normalizePools((raw as any)?.proxyPools);
+  const proxy = normalizeProxySettings((raw as any)?.proxy);
   const routingMode: RoutingMode = s.routingMode === "round-robin" ? "round-robin" : "priority";
   const clampSec = (v: unknown, fallback: number): number => {
     const n = Number(v);
@@ -277,6 +284,8 @@ export function normalizeConfig(raw: unknown, d: ConfigDefaults): PolyConfig {
     emailOrder,
     browseOrder,
     ...(Object.keys(aiPlatformOrder).length ? { aiPlatformOrder } : {}),
+    ...(proxyPools.length ? { proxyPools } : {}),
+    ...(proxy && Object.keys(proxy).length ? { proxy } : {}),
     settings: {
       port: Number.isInteger(s.port) && s.port >= 1024 && s.port <= 65535 ? s.port : 6277,
       token: typeof s.token === "string" ? s.token : "",

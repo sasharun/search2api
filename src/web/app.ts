@@ -1012,6 +1012,8 @@ export function buildWebApp(deps: WebDeps) {
       emailOrder: cfg.emailOrder,
       browseOrder: cfg.browseOrder,
       ...(cfg.aiPlatformOrder ? { aiPlatformOrder: cfg.aiPlatformOrder } : {}),
+      ...(cfg.proxyPools ? { proxyPools: cfg.proxyPools } : {}),
+      ...(cfg.proxy ? { proxy: cfg.proxy } : {}),
       settings,
     });
     return c.json({ ok: true, requiresRestart, config: publicConfig(deps.getConfig(), deps.adapters) });

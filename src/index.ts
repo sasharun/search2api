@@ -39,6 +39,11 @@ import { buildWebApp } from "./web/app.js";
 import type { Capability, TestResult } from "./types.js";
 import { VERSION } from "./version.js";
 import { mountSecurity } from "./web/security.js";
+import { ProxyStore } from "./proxy/store.js";
+import { ProxyService } from "./proxy/service.js";
+import { mountProxyRoutes } from "./proxy/routes.js";
+import { startRelay } from "./proxy/relay.js";
+import { PROXY_DEFAULTS } from "./proxy/config.js";
 
 function findFreePort(start: number, host: string, tries = 20): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -165,12 +170,48 @@ async function main(): Promise<void> {
   const recorder = { record: (e: Parameters<HistoryStore["record"]>[0]) => { history.record(e); metrics.record(e); } };
   const router = new SearchRouter({ getConfig, usage, adapters: ADAPTERS, history: recorder });
 
+  const proxyStore = new ProxyStore(configDir());
+  const flushProxy = () => proxyStore.flush();
+  process.on("exit", flushProxy);
+  for (const sig of ["SIGTERM", "SIGINT"] as const) {
+    process.once(sig, () => {
+      flushProxy();
+      process.exit(0);
+    });
+  }
+
   const month = () => usage.monthKey();
   const status = () => buildStatus(getConfig(), usage, ADAPTERS);
   const saveConfig = (next: PolyConfig): void => {
     store.save(next);
     cfg = next;
     clearRemoteQuotaCache();
+  };
+
+  const proxy = new ProxyService({ getConfig, saveConfig: (next) => saveConfig(next), store: proxyStore });
+  const relayState: { listening: boolean; host?: string; port?: number; error?: string } = { listening: false };
+  /** Start the relay once there is a pool (or relayEnabled:true); called at boot and after pools are added. */
+  let relayStarting: Promise<void> | null = null;
+  const ensureRelay = (): Promise<void> => {
+    if (relayState.listening || relayStarting) return relayStarting ?? Promise.resolve();
+    const current = getConfig();
+    const pc = current.proxy ?? {};
+    if (!(pc.relayEnabled === true || (pc.relayEnabled !== false && (current.proxyPools?.length ?? 0) > 0))) return Promise.resolve();
+    const relayHost = pc.relayHost ?? PROXY_DEFAULTS.relayHost;
+    const relayPort = pc.relayPort ?? PROXY_DEFAULTS.relayPort;
+    relayStarting = startRelay(proxy, { host: relayHost, port: relayPort })
+      .then(() => {
+        Object.assign(relayState, { listening: true, host: relayHost, port: relayPort, error: undefined });
+        console.error(`[search2api] Proxy relay (HTTP + SOCKS5) listening on ${relayHost}:${relayPort}`);
+      })
+      .catch((err: Error) => {
+        Object.assign(relayState, { listening: false, host: relayHost, port: relayPort, error: err.message });
+        console.error(`[search2api] Proxy relay failed to start on ${relayHost}:${relayPort}: ${err.message}`);
+      })
+      .finally(() => {
+        relayStarting = null;
+      });
+    return relayStarting;
   };
 
   const testEngine = async (id: string, kind: Capability, arg: string, signal?: AbortSignal, keyId?: string): Promise<TestResult> => {
@@ -278,6 +319,7 @@ async function main(): Promise<void> {
     dashboardUrl,
     getConfig,
     saveConfig,
+    proxy,
     openDashboard: () => {
       if (dashboardEnabled) openBrowser(security.browserUrl());
     },
@@ -299,6 +341,7 @@ async function main(): Promise<void> {
       monitor: (range, tz) => metrics.summary(range as MonitorRange, tz),
     }),
   );
+  mountProxyRoutes(app, { service: proxy, getConfig, saveConfig, relayStatus: () => relayState, ensureRelay: args.http ? ensureRelay : undefined });
   mountMcpHttp(app, mcpDeps, security);
 
   if (httpNeeded) {
@@ -309,6 +352,8 @@ async function main(): Promise<void> {
     });
     if (dashboardEnabled) console.error(`[search2api] Dashboard: ${dashboardUrl()}`);
   }
+
+  if (args.http) await ensureRelay();
 
   if (args.http) {
     console.error(
