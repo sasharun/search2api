@@ -8,6 +8,7 @@ function fixture(token = '') {
     for (const route of ['/', '/app.js', '/i18n.js', '/style.css', '/api/config'])
         app.get(route, c => c.text('ok'));
     app.post('/api/test', c => c.json({ ok: true }));
+    app.post('/api/v1/proxy/lease', c => c.json({ ok: true }));
     return { app, security };
 }
 const base = 'http://127.0.0.1:6277';
@@ -202,4 +203,13 @@ test('MCP status reports quota period, units, source and estimates', async () =>
         assert.equal(keyless.quota.limit, null);
         assert.equal(keyless.quota.providerTotalUsed, null);
     } finally { await client.close();await server.close(); }
+});
+
+test('bare POST /api/v1/proxy/lease (no body) is accepted with the bearer token only', async () => {
+    const { app } = fixture('secret-fixture');
+    const auth = { authorization: 'Bearer secret-fixture' };
+    assert.equal((await app.request(base + '/api/v1/proxy/lease', { method: 'POST', headers: auth })).status, 200);
+    assert.equal((await app.request(base + '/api/v1/proxy/lease', { method: 'POST', headers: { ...auth, 'content-type': 'text/plain' }, body: 'x' })).status, 415);
+    assert.equal((await app.request(base + '/api/test', { method: 'POST', headers: auth })).status, 415);
+    assert.equal((await app.request(base + '/api/v1/proxy/lease', { method: 'POST' })).status, 401);
 });

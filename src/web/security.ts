@@ -67,8 +67,10 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
             return c.notFound();
         if (pathname === '/login' || pathname === '/healthz' || pathname.startsWith('/engine-logos/') || publicFiles.has(pathname))
             return next();
+        let bearerOk = !options.token;
         if (options.token) {
             const bearer = c.req.header('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1] ?? '';
+            bearerOk = equal(bearer, options.token);
             // MCP remains bearer-only; browser sessions authorize dashboard APIs.
             const sess = pathname !== '/mcp' ? readSession(getCookie(c, COOKIE)) : null;
             const validSession = !!sess;
@@ -83,8 +85,12 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
         }
         if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(c.req.method) && (pathname.startsWith('/api/') || pathname === '/mcp')) {
             const type = c.req.header('content-type')?.split(';')[0].trim().toLowerCase();
+            // A bare `POST /api/v1/proxy/lease` (no body, no media type) means "defaults"; allowed only with the
+            // bearer token (never on a cookie session), so it cannot be triggered cross-site.
+            const len = c.req.header('content-length');
+            const bareLease = c.req.method === 'POST' && pathname === '/api/v1/proxy/lease' && !type && (!len || len === '0') && bearerOk;
             // DELETE without a body does not need a media type.
-            if (c.req.method !== 'DELETE' && type !== 'application/json')
+            if (c.req.method !== 'DELETE' && !bareLease && type !== 'application/json')
                 return c.json({ error: '需要 application/json' }, 415);
         }
         await next();
