@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Thin CLI client for search2api.
 
-Supports seven capabilities:
+Supports seven capabilities plus residential proxy leases:
   search2api.py search "question" [--provider auto|keenable|exa|jina|...]
   search2api.py fetch URL [--provider auto|keenable|tavily|jina|...]
   search2api.py serp "keyword" [--gl us] [--hl en] [--num 10] [--provider auto|serper|apify|serpapi|jina|searlo]
@@ -10,6 +10,11 @@ Supports seven capabilities:
   search2api.py email someone@example.com [more@example.com ...] [--provider auto|searlo]   (max 25)
   search2api.py browse URL [--format markdown|html|cleaned_html|readability|links|screenshot|pdf] [--max-chars 20000]
                 [--delay MS] [--screenshot] [--pdf] [--full-page] [--links] [--proxy-url URL] [--region us-east] [--json] [--provider auto|steel]
+  search2api.py proxy lease [--country us] [--type residential|mobile] [--rotating] [--minutes 30] [--socks5] [--target URL] [--pool ID] [--vendor V] [--no-check] [--json]
+  search2api.py proxy report LEASE_ID ok|bad [--reason captcha] [--target URL]
+  search2api.py proxy release LEASE_ID
+  search2api.py proxy leases [--active]
+  search2api.py proxy stats [--by pool|vendor|country] [--since 2026-12-19T00:00:00Z]
 
 Reads SEARCH2API_URL, SEARCH2API_TOKEN, SEARCH2API_TIMEOUT from env or ~/.config/search2api.env
 (legacy WEB_RESEARCH_HUB_* names and ~/.config/web-research-hub.env still work).
@@ -46,7 +51,7 @@ def load_cfg():
     return cfg
 
 
-def call_hub(path, payload, timeout=None):
+def call_hub(path, payload, timeout=None, method=None):
     cfg = load_cfg()
     base = cfg.get("URL", "http://127.0.0.1:6277").rstrip("/")
     token = cfg.get("TOKEN", "").strip()
@@ -61,8 +66,9 @@ def call_hub(path, payload, timeout=None):
         headers["Authorization"] = f"Bearer {token}"
     req = urllib.request.Request(
         f"{base}{path}",
-        data=json.dumps(payload).encode("utf-8"),
+        data=json.dumps(payload).encode("utf-8") if payload is not None else None,
         headers=headers,
+        method=method or ("POST" if payload is not None else "GET"),
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -81,7 +87,75 @@ def format_email(r):
     return f"{r.get('email')}: {r.get('status')}{score}{extra}{prov}{reason} via {r.get('engine')}"
 
 
+def proxy_cmd(args):
+    """proxy lease/report/release/leases/stats — residential proxy leases through the search2api relay."""
+    if not args:
+        print(__doc__, file=sys.stderr)
+        return 1
+    sub, rest = args[0], args[1:]
+    opts, pos, i = {}, [], 0
+    while i < len(rest):
+        a = rest[i]
+        if a in ("--country", "--type", "--minutes", "--target", "--pool", "--vendor", "--reason", "--by", "--since") and i + 1 < len(rest):
+            opts[a[2:]] = rest[i + 1]
+            i += 2
+        elif a.startswith("--"):
+            opts[a[2:]] = True
+            i += 1
+        else:
+            pos.append(a)
+            i += 1
+    as_json = bool(opts.get("json"))
+    if sub == "lease":
+        payload = {"sticky": not opts.get("rotating"), "protocol": "socks5" if opts.get("socks5") else "http"}
+        for k in ("country", "type", "target", "pool", "vendor"):
+            if k in opts:
+                payload[k] = opts[k]
+        if "minutes" in opts:
+            payload["minutes"] = int(opts["minutes"])
+        if opts.get("no-check"):
+            payload["check"] = False
+        try:
+            res = call_hub("/api/v1/proxy/lease", payload, timeout=120.0)
+        except RuntimeError as e:
+            print(f"search2api proxy lease failed: {e}", file=sys.stderr)
+            return 1
+        if as_json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0
+        print(res["proxyUrl"])
+        print(f"# lease {res['leaseId']} sticky={res['sticky']} expires {res['expiresAt']} via {res['vendor']}", file=sys.stderr)
+        print(f"# exit {res.get('exitIp')} {res.get('country') or ''} {res.get('city') or ''} — {res.get('isp') or ''}", file=sys.stderr)
+        if res.get("quotaWarning"):
+            print(f"# warning: {res['quotaWarning']}", file=sys.stderr)
+        return 0
+    try:
+        if sub == "report" and len(pos) >= 2:
+            payload = {"ok": pos[1].lower() in ("ok", "good", "true", "1")}
+            for k in ("reason", "target"):
+                if k in opts:
+                    payload[k] = opts[k]
+            res = call_hub(f"/api/v1/proxy/lease/{pos[0]}/report", payload)
+        elif sub == "release" and pos:
+            res = call_hub(f"/api/v1/proxy/lease/{pos[0]}", None, method="DELETE")
+        elif sub == "leases":
+            res = call_hub("/api/v1/proxy/leases" + ("?active=1" if opts.get("active") else ""), None)
+        elif sub == "stats":
+            q = f"?by={opts.get('by', 'pool')}" + (f"&since={opts['since']}" if "since" in opts else "")
+            res = call_hub("/api/v1/proxy/stats" + q, None)
+        else:
+            print(__doc__, file=sys.stderr)
+            return 1
+    except RuntimeError as e:
+        print(f"search2api proxy {sub} failed: {e}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv):
+    if len(argv) >= 2 and argv[1] == "proxy":
+        return proxy_cmd(argv[2:])
     if len(argv) < 3 or argv[1] not in ("search", "fetch", "serp", "maps", "ai", "email", "browse"):
         print(__doc__, file=sys.stderr)
         return 1
