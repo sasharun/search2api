@@ -46,7 +46,7 @@ search2api 在本地起一个网关，把多家服务商统一成七种能力，
 - **额度与余额**：按月 / 按日限额，本地计数 + 支持的平台实时查询余额（如 Keenable、Tavily、Serper、Searlo）。
 - **自动兜底可见**：每次返回都带 `attempts`，哪家失败、为什么失败一目了然。
 - **中文管理台**：概览、监控、路由编排、密钥池、调试台、请求历史、选型调研、接入设置。
-- **住宅代理池（中继）**：粘贴 `host:port:user:pass` 挂多家住宅代理，Agent 按国家领取已自检（国家、坏 IP、机房 IP）的粘性 / 轮换代理，经本机中继（HTTP + SOCKS5 同端口）转发，按租约计流量、按池 / 供应商 / 国家统计干净度和剩余流量。详见 [docs/proxy.md](docs/proxy.md)。
+- **住宅代理池（中继）**：粘贴 `host:port:user:pass` 挂多家住宅代理，Agent 只需 `POST /api/v1/proxy/lease`（不带 body = 美国、粘性 30 分钟）就领到已自检（国家、坏 IP、机房 IP）的代理，池子严格按管理员设定的顺序依次尝试，经本机中继（HTTP + SOCKS5 同端口）转发，按租约计流量、按池 / 供应商 / 国家统计干净度和剩余流量。详见 [docs/proxy.md](docs/proxy.md)。
 - **多种接入方式**：REST API、MCP（Streamable HTTP / stdio）、零依赖 Python CLI，以及给 Claude Code / Codex / OpenCode 用的 Skill（一句话安装）。
 - **安全默认**：只监听 `127.0.0.1`；绑定公网地址时强制要求 Bearer Token。
 
@@ -168,9 +168,9 @@ curl -s http://127.0.0.1:6277/api/v1/browse -H "Content-Type: application/json" 
 
 ```sh
 curl -s http://127.0.0.1:6277/api/v1/proxy/lease -H "Content-Type: application/json" \
-  -d '{"country":"us","sticky":true,"minutes":30}'      # → proxyUrl / socks5Url / exitIp / checks / expiresAt
+  -X POST                    # 最简用法：不带 body = 美国、粘性 30 分钟；其他国家 -d '{"country":"de"}'，不限国家 "any" → proxyUrl / socks5Url / exitIp / sticky / expiresAt
 curl -s http://127.0.0.1:6277/api/v1/proxy/lease/<leaseId>/report -H "Content-Type: application/json" \
-  -d '{"ok":false,"reason":"captcha","target":"https://site.com"}'
+  -d '{"ok":false,"reason":"captcha"}'                 # 不好用就报告，再 lease 一个（该 IP 自动排除）
 curl -s "http://127.0.0.1:6277/api/v1/proxy/stats?by=vendor"
 ```
 
@@ -225,8 +225,8 @@ python3 client/search2api.py maps   "coffee" --ll @37.3382,-121.8863,13z     # �
 python3 client/search2api.py ai     "best crm for startups" --platform gemini
 python3 client/search2api.py email  someone@example.com other@example.com
 python3 client/search2api.py browse "https://example.com" --format markdown --max-chars 20000
-python3 client/search2api.py proxy lease --country us             # 输出一行代理 URL；--rotating / --socks5 / --json
-python3 client/search2api.py proxy report <leaseId> bad --reason captcha --target https://site.com
+python3 client/search2api.py proxy lease                          # 输出一行美国代理 URL；--country de / --rotating / --socks5 / --json
+python3 client/search2api.py proxy report <leaseId> bad --reason captcha   # 然后再 lease 一个
 python3 client/search2api.py proxy stats --by vendor
 ```
 
@@ -294,7 +294,7 @@ search2api 基于 Robin Bially 的 [search-rotation](https://github.com/robin-bi
 | Browse | `POST /api/v1/browse {url, format?, screenshot?, pdf?, fullPage?, delay?/waitFor?, useProxy?, proxyUrl?, region?, timeout?, maxChars?, includeLinks?, base64?}` → `finalUrl, statusCode, title, content, truncated, totalChars, links?, linksCount, screenshotUrl?, pdfUrl?, blocked?, mode, costUsd?, estimatedCostUsd` | `browse_page` | 90 s |
 - **Steel specifics (Browse)**: quick actions (`/v1/scrape`, `/v1/screenshot`, `/v1/pdf`) return hosted file URLs, not base64. Free Launch plan: one-time $30 credits; browser time $0.10/h billed per second plus $5 per 1,000 `/scrape` calls; 20 quick actions per minute per client IP; 10 concurrent sessions (search2api caps each key at 8, `maxConcurrent` extra). `useProxy`, CAPTCHA solving and Stealth need a one-time $10 deposit, otherwise Steel answers 403 `deposit_required`: search2api never sends `useProxy` unless asked and returns that as a non-retryable `INVALID_INPUT` without cooling the key. Your own proxy is free: pass `proxyUrl` (or set a per-key browser proxy) and the page is read in a full session (create → CDP → always released; images / fonts / media blocked). Steel has no balance API, so the dashboard shows n/a. Steel also serves the AI route's `chatgpt` platform after Searlo (`aiOrder: ["searlo","steel"]`): it drives logged-out chatgpt.com in a Steel session (playwright-core `connectOverCDP`, no proxy; wait 0.8 s, one `insertText`, Enter, resend once if the page still says "Where should we begin?"; done when the last `[data-assistant-markdown-root]` is over 200 chars and unchanged for three 1 s polls; 120 s cap, `complete:false` if still growing), returns `answer, answerMarkdown, headings, citations` (links in the answer, `utm_source` kept) and the exact session `costUsd`. Measured 14-29 s and $0.0004-0.0008 per answer with no daily cap, so it takes over when Searlo's 20-a-day quota is used up. Next step, not built yet: session-driven browser tasks (click, fill, stay signed in) from natural-language instructions.
 - **Searlo specifics**: free accounts get 20 AI answers per UTC day (all engines, per account); search2api counts them locally per key (`aiDailyLimit`, 0 = unlimited), skips exhausted keys and returns 429 `QUOTA_EXHAUSTED` with `resetAt` when none is left. AI client timeouts default to 180 s (ChatGPT / Copilot) and 150 s (Gemini); a timed-out answer is still billed upstream, so it is never retried and the error carries `maybeCharged: true`. Cloudflare cuts proxied requests at ~100 s: call long AI answers on the origin / `127.0.0.1:6277` or via MCP. SERP accepts Serper-style `tbs` (`qdr:…` → `dateRestrict`), `location` (city/state skips Searlo, which is country-only) and `rich: true` (full `/serp`: local pack, People Also Ask, knowledge graph, related searches, AI Overview).
-- **Residential proxy pools (relay mode)**: paste `host:port:user:pass` lines from several vendors (Rainproxy, Nyxon, SerpProxies, Loopway, or any vendor via a username template). `POST /api/v1/proxy/lease {country, sticky, minutes}` returns a relay URL whose exit IP was already self-checked (country, bad-IP list, datacenter flag, optional target probe) with automatic retries; `POST /api/v1/proxy/lease/:id/report {ok:false}` blacklists the IP. One relay port speaks HTTP and SOCKS5, counts bytes per lease, logs every connection, and tracks remaining traffic and cleanliness per pool / vendor / country. MCP tools `get_proxy` / `report_proxy`. See [docs/proxy.md](docs/proxy.md).
+- **Residential proxy pools (relay mode)**: paste `host:port:user:pass` lines from several vendors (Rainproxy, Nyxon, SerpProxies, Loopway, or any vendor via a username template). Minimal agent usage is a bare `POST /api/v1/proxy/lease` with no body (= US, sticky 30 min; pass `{"country":"de"}` for another country, `"any"` for no restriction), then use `proxyUrl`; the exit IP was already self-checked (country, bad-IP list, datacenter flag, optional target probe). Pools are tried strictly in the admin's priority order, falling through to the next only when one fails. On failure call `POST /api/v1/proxy/lease/:id/report {ok:false}` (blacklists the IP, ends the lease) and lease again. One relay port speaks HTTP and SOCKS5, counts bytes per lease, logs every connection, and tracks remaining traffic and cleanliness per pool / vendor / country. MCP tools `get_proxy` / `report_proxy`. See [docs/proxy.md](docs/proxy.md).
 - A simple **monitor** page: request volume, success rate, latency (P50/P95), per-route and per-engine health, recent failures.
 - Binds to `127.0.0.1` by default; any non-loopback bind requires a bearer token (`--token` / `SEARCH2API_TOKEN`).
 

@@ -1860,6 +1860,7 @@ function renderProxy() {
     const t = px.test[p.id];
     const testOut = t ? `<div class="muted" style="font-size:12px;margin-top:4px">${t.loading ? "测试中..." : esc(t.text)}</div>` : "";
     return `<tr>
+      <td style="white-space:nowrap"><b>${p.priority ?? ""}</b> <button class="btn btn-sm" data-act="px-up" data-id="${esc(p.id)}" title="上移">↑</button><button class="btn btn-sm" data-act="px-down" data-id="${esc(p.id)}" title="下移">↓</button></td>
       <td><label class="switch"><input type="checkbox" data-act="px-toggle" data-id="${esc(p.id)}" ${p.enabled ? "checked" : ""}><span class="slider"></span></label></td>
       <td><b>${esc(p.label || p.id)}</b><div class="muted" style="font-size:12px">${esc(p.vendorLabel)} · ${esc(p.type)} · ${esc(p.protocol)}://${esc(p.host)}:${p.port} · ${esc(p.baseUser || "")}</div>${testOut}</td>
       <td>${p.caps.sticky ? `粘性 ≤${p.caps.maxStickyMinutes}m` : ""}${p.caps.sticky && p.caps.rotating ? " / " : ""}${p.caps.rotating ? "轮换" : ""}</td>
@@ -1895,11 +1896,11 @@ function renderProxy() {
       <div class="card-head"><div><h2 class="card-title">中继网关</h2>
         <p class="muted" style="margin:4px 0 0">${relay.listening ? `✅ 正在监听 ${esc(relay.host)}:${relay.port}（同一端口支持 HTTP 代理与 SOCKS5）` : `⚠️ 未运行${relay.error ? "：" + esc(relay.error) : "（添加代理池后重启服务即启动）"}`} · 对外地址 <code>${esc(host)}:${px.settings?.relayPort ?? ""}</code></p></div>
         <button class="btn btn-sm" data-act="px-refresh">⟳ 刷新</button></div>
-      <p class="muted" style="font-size:13px">Agent 领取：<code>POST /api/v1/proxy/lease {"country":"us","sticky":true,"minutes":30}</code> → 返回 <code>proxyUrl</code>，出口 IP 已自检；不好用就 <code>POST /api/v1/proxy/lease/:id/report {"ok":false}</code> 再领一个。</p>
+      <p class="muted" style="font-size:13px">Agent 领取：<code>POST /api/v1/proxy/lease</code>（不带 body = 美国、粘性 30 分钟；其他国家 <code>{"country":"de"}</code>）→ 返回 <code>proxyUrl</code>，出口 IP 已自检；不好用就 <code>POST /api/v1/proxy/lease/:id/report {"ok":false}</code> 再领一个。池子严格按下表「顺序」从上往下试，当前池自检/国家不符/没流量/出错才换下一个。</p>
     </div>
     <div class="card" style="margin-bottom:16px">
       <div class="card-head"><div><h2 class="card-title">代理池 <span class="pill pill-muted">${px.pools.length}</span></h2></div></div>
-      ${px.pools.length ? `<div class="table-wrap"><table><thead><tr><th>启用</th><th>池</th><th>能力</th><th>剩余流量</th><th>已用流量</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>` : '<p class="muted">还没有代理池，在下面粘贴添加。</p>'}
+      ${px.pools.length ? `<div class="table-wrap"><table><thead><tr><th>顺序</th><th>启用</th><th>池</th><th>能力</th><th>剩余流量</th><th>已用流量</th><th>操作</th></tr></thead><tbody>${poolRows}</tbody></table></div>` : '<p class="muted">还没有代理池，在下面粘贴添加。</p>'}
       <div style="margin-top:14px">
         <textarea id="px-lines" rows="4" style="width:100%;font-family:monospace" placeholder="每行一个：host:port:user:pass（按主机自动识别供应商：rainproxy / nyxon / serpproxies / loopway，其他按 generic）"></textarea>
         <div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;align-items:center">
@@ -1933,6 +1934,15 @@ async function proxyAction(act, el) {
     if ($("#px-template").value.trim()) body.userTemplate = $("#px-template").value.trim();
     const r = await api("/api/proxy/pools", { method: "POST", body });
     toast(r.errors?.length ? "error" : "ok", `已添加 ${r.added.length} 个${r.duplicates.length ? `，重复 ${r.duplicates.length}` : ""}${r.errors.length ? `，错误：${r.errors.join("; ")}` : ""}`);
+    return loadProxy();
+  }
+  if (act === "px-up" || act === "px-down") {
+    const ids = px.pools.map((p) => p.id);
+    const i = ids.indexOf(id);
+    const j = act === "px-up" ? i - 1 : i + 1;
+    if (i < 0 || j < 0 || j >= ids.length) return;
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    await api("/api/proxy/pools/order", { method: "PUT", body: { ids } });
     return loadProxy();
   }
   if (act === "px-del") {

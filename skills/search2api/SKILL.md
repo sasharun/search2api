@@ -16,8 +16,8 @@ python3 $S2A maps "coffee" --location "San Jose, CA"          # 或 --ll @37.338
 python3 $S2A ai "best crm for startups" --platform chatgpt     # chatgpt | copilot | gemini
 python3 $S2A email someone@example.com [more@example.com ...]  # 最多 25 个
 python3 $S2A browse "https://example.com" --max-chars 20000     # --format html|readability|links|screenshot|pdf，--delay 2000，--screenshot
-python3 $S2A proxy lease --country us                         # stdout 一行代理 URL（粘性 30 分钟），--rotating 轮换 IP，--socks5，--json 看全部字段
-python3 $S2A proxy report <leaseId> bad --reason captcha --target https://site.com   # 用着不行就报告，然后重新 lease
+python3 $S2A proxy lease                                      # stdout 一行代理 URL（默认美国、粘性 30 分钟）；--country de 换国家，--json 看全部字段
+python3 $S2A proxy report <leaseId> bad --reason captcha       # 用着不行就报告，然后重新 lease（该 IP 自动排除）
 python3 $S2A proxy stats --by vendor
 ```
 
@@ -28,7 +28,7 @@ python3 $S2A proxy stats --by vendor
 - `ai`：返回该 AI 助手给普通用户的真实回答和引用来源，用于 AI 可见度 / 品牌提及检查；每次 15-60 秒、消耗 credits（Gemini 4、ChatGPT/Copilot 8），不要拿它当通用大模型调用，也不要并发多次刷同一问题。
 - `email`：返回 valid / invalid / catch_all / unknown 及评分、一次性邮箱、角色账号等；不会发信。每个明确结论消耗 5 credits。
 - `browse`：用云浏览器（Steel）真渲染页面，返回 markdown（或 html / 正文 / 链接）、标题、状态码、最终 URL；`--format screenshot|pdf` 或 `--screenshot` 给托管文件链接。每次计费（约 $0.005 + 几秒浏览器时长），先用 `fetch`，抓不到或内容是空壳再用它。结果带 `BLOCKED` 说明拿到的是反爬验证码页，不是正文。不要加 `--use-proxy`（账户未验证会直接失败）。
-- `proxy lease`：网关挑一个供应商池、开新会话、先自检出口 IP（国家对得上、不在坏 IP 名单、不是机房 IP）再给你，直接把输出的 URL 当 HTTP 代理用（`curl -x "$URL" ...`；`--json` 里还有 `socks5Url`、出口 IP、城市、ISP、到期时间）。默认粘性 30 分钟同一个 IP；`--rotating` 是每个连接换 IP 的池子；默认只发住宅 IP，确实需要移动网络 IP 时加 `--type mobile`（更贵）。代理连不上、被封、出验证码：`proxy report <leaseId> bad --reason ... --target ...`，再 lease 一个新的，不用管别的。流量按池子计费，不要用它下载大文件；只在确实需要住宅 IP 时用。用完可以 `proxy release <leaseId>`。
+- `proxy lease`：什么都不给 = 美国、粘性 30 分钟；要别的国家给 `--country de`，不限国家 `--country any`。网关自己挑池、开新会话、先自检出口 IP（国家对得上、不在坏 IP 名单、不是机房 IP）再给你，直接把输出的 URL 当 HTTP 代理用（`curl -x "$URL" ...`；`--json` 里还有 `socks5Url`、出口 IP、到期时间）。默认粘性 30 分钟同一个 IP；返回的 `sticky=false` 表示这个代理每个连接可能换 IP（stderr 会有 note）。代理连不上、被封、出验证码：`proxy report <leaseId> bad --reason ...`，再 `proxy lease` 一个新的，被报告的 IP 不会再发给你，不用管别的。流量按池子计费，不要用它下载大文件；只在确实需要代理 IP 时用。用完可以 `proxy release <leaseId>`。
 - 排查时可加 `--provider <引擎id>` 指定单路，例如 `--provider keenable`、`--provider exa`、`--provider tavily`、`--provider jina`。
 - 版本号、价格这类时效信息不要直接采信搜索摘录：能用 `npm view`、`gh api`、官方页面直接查的就去查，或用 `fetch` 打开原文核对日期。
 

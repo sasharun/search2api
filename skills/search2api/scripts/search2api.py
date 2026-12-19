@@ -10,7 +10,7 @@ Supports seven capabilities plus residential proxy leases:
   search2api.py email someone@example.com [more@example.com ...] [--provider auto|searlo]   (max 25)
   search2api.py browse URL [--format markdown|html|cleaned_html|readability|links|screenshot|pdf] [--max-chars 20000]
                 [--delay MS] [--screenshot] [--pdf] [--full-page] [--links] [--proxy-url URL] [--region us-east] [--json] [--provider auto|steel]
-  search2api.py proxy lease [--country us] [--type residential|mobile] [--rotating] [--minutes 30] [--socks5] [--target URL] [--pool ID] [--vendor V] [--no-check] [--json]
+  search2api.py proxy lease [--country us|de|any] [--rotating] [--minutes 30] [--socks5] [--target URL] [--json]   (all optional; advanced: --type T --pool ID --vendor V --no-check)
   search2api.py proxy report LEASE_ID ok|bad [--reason captcha] [--target URL]
   search2api.py proxy release LEASE_ID
   search2api.py proxy leases [--active]
@@ -107,7 +107,12 @@ def proxy_cmd(args):
             i += 1
     as_json = bool(opts.get("json"))
     if sub == "lease":
-        payload = {"sticky": not opts.get("rotating"), "protocol": "socks5" if opts.get("socks5") else "http"}
+        # Minimal body: the server defaults everything (US, sticky 30 min, pools in priority order).
+        payload = {}
+        if opts.get("rotating"):
+            payload["sticky"] = False
+        if opts.get("socks5"):
+            payload["protocol"] = "socks5"
         for k in ("country", "type", "target", "pool", "vendor"):
             if k in opts:
                 payload[k] = opts[k]
@@ -124,7 +129,9 @@ def proxy_cmd(args):
             print(json.dumps(res, ensure_ascii=False, indent=2))
             return 0
         print(res["proxyUrl"])
-        print(f"# lease {res['leaseId']} sticky={res['sticky']} expires {res['expiresAt']} via {res['vendor']}", file=sys.stderr)
+        print(f"# lease {res['leaseId']} sticky={res['sticky']} expires {res['expiresAt']}", file=sys.stderr)
+        if res.get("stickyNote"):
+            print(f"# note: {res['stickyNote']}", file=sys.stderr)
         print(f"# exit {res.get('exitIp')} {res.get('country') or ''} {res.get('city') or ''} — {res.get('isp') or ''}", file=sys.stderr)
         if res.get("quotaWarning"):
             print(f"# warning: {res['quotaWarning']}", file=sys.stderr)

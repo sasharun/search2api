@@ -1,21 +1,26 @@
 /**
- * Proxy lease service: picks a pool, builds a per-lease upstream username, self-checks the exit
- * IP through the upstream (country, bad-IP list, hosting flag, optional target probe), retries
- * with a fresh session / other pools, and hands out relay credentials. Also: reports, release,
+ * Proxy lease service: walks the pools strictly in the user's priority order, builds a per-lease
+ * upstream username, self-checks the exit IP through the upstream (country, bad-IP list, hosting
+ * flag, optional target probe), retries a fresh session on the same pool for IP-level failures and
+ * falls through to the next pool when a pool fails (country, proxy error, quota), and hands out
+ * relay credentials. Every lease starts again from the top of the list. Also: reports, release,
  * relay auth, connection accounting, stats and per-pool quota.
  */
 import { createHash, randomBytes, randomInt, timingSafeEqual } from "node:crypto";
 import type { PolyConfig } from "../config.js";
-import { PROXY_DEFAULTS, maskSecret, poolCaps, type ProxyPool, type ProxySettings } from "./config.js";
+import { PROXY_DEFAULTS, maskSecret, orderPools, poolCaps, type ProxyPool, type ProxySettings } from "./config.js";
 import type { CheckRecord, LeaseChecks, LeaseRecord, ProxyStore } from "./store.js";
 import { getThrough, type MiniResponse, type UpstreamTarget } from "./upstream.js";
 import { buildPass, buildUser, getVendor, normalizeCountry } from "./vendors.js";
 
 export const GB = 1e9;
 
+/** Every field is optional: `{}` (or no body) = US, sticky 30 min, pools in priority order. */
+export const DEFAULT_LEASE_COUNTRY = "us";
 export interface LeaseInput {
+  /** 2-letter ISO code; omitted = "us"; "any" (or "*") = no country targeting. */
   country?: string;
-  /** Pool type: residential (default), mobile, datacenter, isp, or "any". */
+  /** Optional filter by pool type (residential, mobile, datacenter, isp); default = every pool in order. */
   type?: string;
   sticky?: boolean;
   minutes?: number;
@@ -33,11 +38,22 @@ export class ProxyError extends Error {
   constructor(
     message: string,
     readonly code: "INVALID_INPUT" | "NO_POOL" | "CHECK_FAILED" | "NOT_FOUND",
-    readonly attempts: { poolId: string; vendor: string; reason: string; exitIp?: string }[] = [],
+    readonly attempts: LeaseAttempt[] = [],
   ) {
     super(message);
   }
 }
+
+export interface LeaseAttempt {
+  poolId: string;
+  poolLabel?: string;
+  vendor: string;
+  reason: string;
+  exitIp?: string;
+}
+
+/** How a failed self-check is handled: `ip` = try a fresh session on the same pool; anything else = next pool. */
+export type CheckFailKind = "ip" | "country" | "proxy" | "info";
 
 export type Prober = (up: UpstreamTarget, url: string, opts?: { timeoutMs?: number; maxBytes?: number }) => Promise<MiniResponse>;
 
@@ -194,6 +210,7 @@ export class ProxyService {
       passTemplate: p.passTemplate ?? getVendor(p.vendor).passTemplate ?? null,
       caps,
       enabled: p.enabled,
+      priority: orderPools(this.pools()).indexOf(p) + 1,
       weight: p.weight,
       countries: p.countries ?? null,
       vendorApiKey: maskSecret(p.vendorApiKey) ?? null,
@@ -205,10 +222,11 @@ export class ProxyService {
 
   /* ---------------- lease ---------------- */
 
-  candidates(input: { country?: string; sticky: boolean; pool?: string; vendor?: string; type?: string }): { pools: ProxyPool[]; skipped: string[] } {
-    const wantType = input.pool ? "any" : input.type || "residential";
+  /** Pools usable for this lease, in strict priority order (no shuffling, no scoring). */
+  candidates(input: { country?: string; pool?: string; vendor?: string; type?: string }): { pools: ProxyPool[]; skipped: string[] } {
+    const wantType = input.type && input.type !== "any" ? input.type : undefined;
     const skipped: string[] = [];
-    const pools = this.pools().filter((p) => {
+    const pools = orderPools(this.pools()).filter((p) => {
       const caps = poolCaps(p);
       const why = !p.enabled
         ? "disabled"
@@ -216,43 +234,22 @@ export class ProxyService {
           ? null
           : input.vendor && p.vendor !== input.vendor
             ? null
-            : wantType !== "any" && (p.type ?? "residential") !== wantType
-            ? null
-            : input.sticky && !caps.sticky && !input.pool
-              ? "rotating-only (no sticky sessions)"
-              : !input.sticky && !caps.rotating && !input.pool
-                ? "sticky-only"
-                : input.country && !caps.country
-                  ? "no country targeting"
-                  : input.country && p.countries && !p.countries.includes(input.country)
-                    ? `country ${input.country} not in allowlist`
-                    : this.quotaView(p)?.exhausted
-                      ? "quota exhausted"
-                      : p.weight <= 0
-                        ? "weight 0"
-                        : "";
+            : wantType && (p.type ?? "residential") !== wantType
+              ? null
+              : input.country && !caps.country
+                ? "no country targeting"
+                : input.country && p.countries && !p.countries.includes(input.country)
+                  ? `country ${input.country} not in allowlist`
+                  : this.quotaView(p)?.exhausted
+                    ? "quota exhausted"
+                    : p.weight <= 0
+                      ? "weight 0"
+                      : "";
       if (why === null) return false;
       if (why) skipped.push(`${p.label ?? p.id}: ${why}`);
       return why === "";
     });
     return { pools, skipped };
-  }
-
-  /** Weighted shuffle so traffic spreads across pools in proportion to weight. */
-  private order(pools: ProxyPool[]): ProxyPool[] {
-    const rest = [...pools];
-    const out: ProxyPool[] = [];
-    while (rest.length) {
-      const total = rest.reduce((s, p) => s + p.weight, 0);
-      let r = Math.random() * total;
-      let idx = 0;
-      for (; idx < rest.length - 1; idx++) {
-        r -= rest[idx].weight;
-        if (r <= 0) break;
-      }
-      out.push(rest.splice(idx, 1)[0]);
-    }
-    return out;
   }
 
   private parseIpApi(r: MiniResponse): IpInfo | null {
@@ -277,7 +274,10 @@ export class ProxyService {
   }
 
   /** One self-check through the upstream. Returns info + bytes or a failure reason. */
-  async selfCheck(up: UpstreamTarget, opts: { country?: string; target?: string; exclude?: Set<string>; allowHosting?: boolean }): Promise<{ ok: boolean; reason?: string; info?: IpInfo; checks: LeaseChecks; bytes: number; sessionDead?: boolean }> {
+  async selfCheck(
+    up: UpstreamTarget,
+    opts: { country?: string; target?: string; exclude?: Set<string>; allowHosting?: boolean },
+  ): Promise<{ ok: boolean; reason?: string; kind?: CheckFailKind; info?: IpInfo; checks: LeaseChecks; bytes: number; sessionDead?: boolean }> {
     let bytes = 0;
     const t0 = this.now();
     const checks: LeaseChecks = { countryMatch: null, hosting: null, proxyFlag: null, blacklisted: false, targetOk: null, latencyMs: 0 };
@@ -302,29 +302,30 @@ export class ProxyService {
         bytes += 0;
         lastErr = err.message;
         // Proxy-level failures (auth, connect) are not fixed by another IP-info source.
-        if (err.code && err.code !== "probe" && err.code !== "bad_response") return { ok: false, reason: lastErr, checks, bytes, sessionDead: err.sessionDead };
+        if (err.code && err.code !== "probe" && err.code !== "bad_response") return { ok: false, reason: lastErr, kind: "proxy", checks, bytes, sessionDead: err.sessionDead };
       }
     }
-    if (!info) return { ok: false, reason: lastErr || "ip info unavailable", checks, bytes };
+    if (!info) return { ok: false, reason: lastErr || "ip info unavailable", kind: "info", checks, bytes };
     checks.hosting = info.hosting;
     checks.proxyFlag = info.proxy;
     if (opts.country) checks.countryMatch = info.country === opts.country;
     const scope = domainOf(opts.target);
-    checks.blacklisted = this.store.isBad(info.ip, scope);
-    if (opts.country && !checks.countryMatch) return { ok: false, reason: `country mismatch (${info.country ?? "?"})`, info, checks, bytes };
-    if (checks.blacklisted) return { ok: false, reason: "exit IP on bad list", info, checks, bytes };
-    if (opts.exclude?.has(info.ip)) return { ok: false, reason: "exit IP excluded by caller", info, checks, bytes };
-    if (info.hosting === true && !opts.allowHosting) return { ok: false, reason: "datacenter/hosting IP", info, checks, bytes };
+    // Without a target, an IP reported bad for any domain is refused too, so "report, then lease again" never returns it.
+    checks.blacklisted = scope ? this.store.isBad(info.ip, scope) : this.store.isBadAny(info.ip);
+    if (opts.country && !checks.countryMatch) return { ok: false, reason: `country mismatch (${info.country ?? "?"})`, kind: "country", info, checks, bytes };
+    if (checks.blacklisted) return { ok: false, reason: "exit IP on bad list", kind: "ip", info, checks, bytes };
+    if (opts.exclude?.has(info.ip)) return { ok: false, reason: "exit IP excluded by caller", kind: "ip", info, checks, bytes };
+    if (info.hosting === true && !opts.allowHosting) return { ok: false, reason: "datacenter/hosting IP", kind: "ip", info, checks, bytes };
     if (opts.target) {
       try {
         const url = /^https?:\/\//i.test(opts.target) ? opts.target : `https://${opts.target}`;
         const r = await this.probe(up, url, { timeoutMs: 20_000, maxBytes: 32_768 });
         bytes += r.bytesUp + r.bytesDown;
         checks.targetOk = r.status > 0 && r.status < 400 && !BLOCK_MARKERS.test(r.body.slice(0, 32_768));
-        if (!checks.targetOk) return { ok: false, reason: `target probe ${r.status}${BLOCK_MARKERS.test(r.body) ? " (block page)" : ""}`, info, checks, bytes };
+        if (!checks.targetOk) return { ok: false, reason: `target probe ${r.status}${BLOCK_MARKERS.test(r.body) ? " (block page)" : ""}`, kind: "ip", info, checks, bytes };
       } catch (e) {
         checks.targetOk = false;
-        return { ok: false, reason: `target probe failed: ${(e as Error).message}`, info, checks, bytes };
+        return { ok: false, reason: `target probe failed: ${(e as Error).message}`, kind: "ip", info, checks, bytes };
       }
     }
     checks.latencyMs = checks.latencyMs || this.now() - t0;
@@ -332,29 +333,26 @@ export class ProxyService {
   }
 
   async lease(input: LeaseInput, reqHost?: string): Promise<Record<string, unknown>> {
-    const country = input.country === undefined || input.country === "" ? undefined : normalizeCountry(input.country);
-    if (input.country && input.country !== "any" && !country) throw new ProxyError("country must be a 2-letter ISO code (or 'any')", "INVALID_INPUT");
+    const country = input.country === undefined || input.country === null || input.country === "" ? DEFAULT_LEASE_COUNTRY : normalizeCountry(input.country);
+    if (input.country && input.country !== "any" && input.country !== "*" && !country) throw new ProxyError("country must be a 2-letter ISO code (or 'any')", "INVALID_INPUT");
     const sticky = input.sticky !== false;
     const minutes = Math.max(1, Math.min(1440, Math.round(Number(input.minutes ?? 30)) || 30));
     const protocol = input.protocol === "socks5" ? "socks5" : "http";
     const check = input.check !== false;
     const s = this.settings();
-    const maxAttempts = Math.max(1, Math.min(10, input.maxAttempts ?? s.checkAttempts));
-    const { pools, skipped } = this.candidates({ country, sticky, pool: input.pool, vendor: input.vendor, type: input.type });
-    if (!pools.length) {
-      const why = sticky && this.pools().some((p) => p.enabled && !poolCaps(p).sticky) && !this.pools().some((p) => p.enabled && poolCaps(p).sticky)
-        ? "no sticky-capable pool is enabled; ask with sticky:false for a rotating pool"
-        : "no pool matches";
-      throw new ProxyError(`${why}${skipped.length ? ` (${skipped.join("; ")})` : ""}`, "NO_POOL");
-    }
+    const maxAttempts = Math.max(1, Math.min(30, Math.round(Number(input.maxAttempts ?? s.checkAttempts)) || s.checkAttempts));
+    const perPool = Math.max(1, s.sessionRetries);
+    const { pools, skipped } = this.candidates({ country, pool: input.pool, vendor: input.vendor, type: input.type });
+    if (!pools.length) throw new ProxyError(`no pool matches${skipped.length ? ` (${skipped.join("; ")})` : ""}`, "NO_POOL");
     const exclude = new Set((input.exclude ?? []).filter((x) => typeof x === "string"));
-    const order = this.order(pools);
-    const attempts: { poolId: string; vendor: string; reason: string; exitIp?: string }[] = [];
-    for (let i = 0; i < maxAttempts; i++) {
-      const pool = order[i % order.length];
+    const attempts: LeaseAttempt[] = [];
+    // Strict priority walk: stay on a pool while its failures are IP-level (fresh session), move on otherwise.
+    for (let pi = 0; pi < pools.length && attempts.length < maxAttempts; pi++) {
+     const pool = pools[pi];
+     for (let t = 0; t < perPool && attempts.length < maxAttempts; t++) {
       const caps = poolCaps(pool);
       const vendor = getVendor(pool.vendor);
-      // An explicitly requested pool may not match the stickiness asked for; the lease says what it really is.
+      // The lease says what the pool really gives: a rotating-only pool serves sticky requests as sticky:false.
       const leaseSticky = sticky ? caps.sticky : !caps.rotating;
       const mins = leaseSticky ? Math.min(minutes, caps.maxStickyMinutes || minutes) : minutes;
       const sid = sessionId(pool.sidStyle ?? vendor.sidStyle);
@@ -378,10 +376,12 @@ export class ProxyService {
         };
         this.store.addCheck(rec);
         if (!res.ok) {
-          attempts.push({ poolId: pool.id, vendor: pool.vendor, reason: res.reason ?? "failed", ...(res.info ? { exitIp: res.info.ip } : {}) });
-          continue;
+          attempts.push({ poolId: pool.id, ...(pool.label ? { poolLabel: pool.label } : {}), vendor: pool.vendor, reason: res.reason ?? "failed", ...(res.info ? { exitIp: res.info.ip } : {}) });
+          if (res.kind === "ip") continue;
+          break;
         }
       }
+      const i = attempts.length;
       const id = randomBytes(6).toString("hex");
       const password = randomBytes(18).toString("base64url");
       const created = this.now();
@@ -437,7 +437,11 @@ export class ProxyService {
         poolId: pool.id,
         poolLabel: pool.label ?? null,
         exitIp: lease.exitIp ?? null,
-        exitIpNote: leaseSticky ? undefined : "rotating pool: every new connection may exit from a different IP; this is the IP seen by the self-check",
+        requestedSticky: sticky,
+        ...(leaseSticky ? {} : { exitIpNote: "rotating pool: every new connection may exit from a different IP; this is the IP seen by the self-check" }),
+        ...(sticky && !leaseSticky ? { stickyNote: `sticky:false: served by ${pool.label ?? pool.vendor}, a rotating-only pool (first working pool in priority order); the exit IP can change on every connection` } : {}),
+        ...(!sticky && leaseSticky ? { stickyNote: `sticky:true: ${pool.label ?? pool.vendor} has no rotating mode, so this lease keeps one session; lease again for a new IP` } : {}),
+        priority: pi + 1,
         country: lease.exitCountry ?? country ?? null,
         city: lease.city ?? null,
         asn: lease.asn ?? null,
@@ -445,10 +449,12 @@ export class ProxyService {
         checks: lease.checks ?? null,
         attempts: i + 1,
         failedAttempts: attempts,
+        ...(skipped.length ? { skippedPools: skipped } : {}),
         ...(quota?.warn ? { quotaWarning: `pool ${pool.label ?? pool.id} has ~${quota.remainingGB} GB left` } : {}),
       };
+     }
     }
-    throw new ProxyError(`no clean proxy after ${attempts.length} attempt(s)`, "CHECK_FAILED", attempts);
+    throw new ProxyError(`no clean proxy after ${attempts.length} attempt(s) over ${new Set(attempts.map((x) => x.poolId)).size} of ${pools.length} pool(s)`, "CHECK_FAILED", attempts);
   }
 
   private effectiveStatus(l: LeaseRecord): LeaseRecord["status"] {
@@ -478,7 +484,8 @@ export class ProxyService {
         this.store.markBad(l.exitIp, target ?? "*", this.settings().badIpTtlHours * 3_600_000, body.reason, l.poolId);
         markedBad = true;
       }
-      if (l.sticky && l.status === "active") {
+      // Any failure report ends the lease; the agent simply leases again (the reported IP is excluded).
+      if (l.status === "active") {
         l.status = "dead";
         l.deadReason = `reported: ${body.reason ?? "bad"}`.slice(0, 200);
       }
@@ -666,7 +673,7 @@ export class ProxyService {
       since: since ? new Date(since).toISOString() : null,
       groups: rows,
       badIps: this.store.badIpCount(),
-      pools: pools.map((p) => ({ id: p.id, label: p.label ?? null, vendor: p.vendor, type: p.type, enabled: p.enabled, quota: this.quotaView(p), traffic: this.store.counter(p.id) })),
+      pools: orderPools(pools).map((p, i) => ({ id: p.id, label: p.label ?? null, priority: i + 1, vendor: p.vendor, type: p.type, enabled: p.enabled, quota: this.quotaView(p), traffic: this.store.counter(p.id) })),
     };
   }
 }

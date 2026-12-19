@@ -35,6 +35,13 @@ export interface ProxyPool {
   rotating?: boolean;
   maxStickyMinutes?: number;
   enabled: boolean;
+  /**
+   * Lease order: leases walk the pools by ascending priority (1 = tried first) and fall through
+   * to the next pool only when the current one fails. A pool without a priority ranks by its
+   * position in config. New pools get max+1 (appended at the end).
+   */
+  priority?: number;
+  /** 0 = never used for leases; any other value is ignored (order comes from priority). */
   weight: number;
   countries?: string[];
   quota?: PoolQuota;
@@ -51,6 +58,7 @@ export interface ProxySettings {
   /** Host/IP returned in proxy URLs (the server's public IP). */
   publicHost?: string;
   checkAttempts?: number;
+  sessionRetries?: number;
   badIpTtlHours?: number;
   maxConnsPerLease?: number;
   quotaWarnRatio?: number;
@@ -61,7 +69,10 @@ export interface ProxySettings {
 export const PROXY_DEFAULTS = {
   relayHost: "0.0.0.0",
   relayPort: 7900,
-  checkAttempts: 4,
+  /** Total self-check attempts per lease across all pools (the walk stops earlier when every pool was tried). */
+  checkAttempts: 12,
+  /** Fresh sessions tried on one pool for IP-level failures (bad-listed / excluded / datacenter IP, target probe) before moving on. */
+  sessionRetries: 2,
   badIpTtlHours: 24,
   maxConnsPerLease: 64,
   quotaWarnRatio: 0.1,
@@ -115,6 +126,7 @@ export function normalizePool(raw: any): ProxyPool | null {
     ...(typeof raw.rotating === "boolean" ? { rotating: raw.rotating } : {}),
     ...(Number.isInteger(raw.maxStickyMinutes) && raw.maxStickyMinutes >= 0 ? { maxStickyMinutes: raw.maxStickyMinutes } : {}),
     enabled: raw.enabled !== false,
+    ...(Number.isFinite(Number(raw.priority)) && raw.priority !== null && raw.priority !== "" ? { priority: Number(raw.priority) } : {}),
     weight: Number.isFinite(Number(raw.weight)) && Number(raw.weight) >= 0 ? Number(raw.weight) : 1,
     ...(Array.isArray(raw.countries) && raw.countries.length
       ? { countries: raw.countries.filter((c: unknown) => typeof c === "string" && /^[a-z]{2}$/i.test(c)).map((c: string) => c.toLowerCase()) }
@@ -146,13 +158,37 @@ export function normalizeProxySettings(raw: any): ProxySettings | undefined {
     ...(str(raw.relayHost) ? { relayHost: str(raw.relayHost) } : {}),
     ...(int(raw.relayPort, 1024, 65535) ? { relayPort: raw.relayPort } : {}),
     ...(str(raw.publicHost) ? { publicHost: str(raw.publicHost) } : {}),
-    ...(int(raw.checkAttempts, 1, 10) ? { checkAttempts: raw.checkAttempts } : {}),
+    ...(int(raw.checkAttempts, 1, 30) ? { checkAttempts: raw.checkAttempts } : {}),
+    ...(int(raw.sessionRetries, 1, 5) ? { sessionRetries: raw.sessionRetries } : {}),
     ...(typeof raw.badIpTtlHours === "number" && raw.badIpTtlHours > 0 && raw.badIpTtlHours <= 24 * 30 ? { badIpTtlHours: raw.badIpTtlHours } : {}),
     ...(int(raw.maxConnsPerLease, 1, 1024) ? { maxConnsPerLease: raw.maxConnsPerLease } : {}),
     ...(typeof raw.quotaWarnRatio === "number" && raw.quotaWarnRatio > 0 && raw.quotaWarnRatio < 1 ? { quotaWarnRatio: raw.quotaWarnRatio } : {}),
     ...(int(raw.graceSec, 0, 3600) !== undefined ? { graceSec: raw.graceSec } : {}),
   };
   return out;
+}
+
+/** Pools in lease order: ascending priority; a pool without one ranks by its config position (1-based), ties keep config order. */
+export function orderPools(pools: ProxyPool[]): ProxyPool[] {
+  return pools
+    .map((p, i) => ({ p, i, k: p.priority ?? i + 1 }))
+    .sort((a, b) => a.k - b.k || a.i - b.i)
+    .map((x) => x.p);
+}
+
+/** Rewrite priorities as 1..n in the given order (ids not listed keep their relative order after the listed ones). */
+export function reorderPools(pools: ProxyPool[], ids: string[]): ProxyPool[] {
+  const cur = orderPools(pools);
+  const listed = ids.map((id) => cur.find((p) => p.id === id || p.label === id)).filter((p): p is ProxyPool => Boolean(p));
+  const seen = new Set(listed.map((p) => p.id));
+  const out = [...listed, ...cur.filter((p) => !seen.has(p.id))];
+  out.forEach((p, i) => (p.priority = i + 1));
+  return out;
+}
+
+/** Next priority for a newly added pool (appended at the end). */
+export function nextPriority(pools: ProxyPool[]): number {
+  return pools.reduce((m, p, i) => Math.max(m, p.priority ?? i + 1), 0) + 1;
 }
 
 export interface PoolCaps {

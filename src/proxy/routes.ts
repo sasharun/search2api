@@ -3,12 +3,12 @@
  *   Lease API (agents, bearer):  POST /api/v1/proxy/lease, POST /api/v1/proxy/lease/:id/report,
  *                                DELETE /api/v1/proxy/lease/:id, GET /api/v1/proxy/leases, GET /api/v1/proxy/stats
  *   Admin (dashboard/bearer):    GET/POST /api/proxy/pools, PATCH/DELETE /api/proxy/pools/:id,
- *                                POST /api/proxy/pools/:id/test, PUT /api/proxy/pools/:id/quota,
+ *                                PUT /api/proxy/pools/order {ids}, POST /api/proxy/pools/:id/test, PUT /api/proxy/pools/:id/quota,
  *                                POST /api/proxy/pools/:id/balance, GET/PUT /api/proxy/settings, GET /api/proxy/vendors
  */
 import type { Context, Hono } from "hono";
 import type { PolyConfig } from "../config.js";
-import { normalizePool, normalizeProxySettings, poolCaps, poolsFromLines, PROXY_DEFAULTS } from "./config.js";
+import { nextPriority, normalizePool, normalizeProxySettings, orderPools, poolCaps, poolsFromLines, PROXY_DEFAULTS, reorderPools } from "./config.js";
 import { ProxyError, type ProxyService } from "./service.js";
 import { detectProtocol } from "./upstream.js";
 import { getVendor, normalizeCountry, VENDORS } from "./vendors.js";
@@ -42,7 +42,9 @@ export function mountProxyRoutes(app: Hono, deps: ProxyRouteDeps): void {
   const svc = deps.service;
 
   app.post("/api/v1/proxy/lease", async (c) => {
-    const body: any = await c.req.json().catch(() => ({}));
+    // No body, an empty body, `null` or non-JSON all mean "defaults" (US, sticky, 30 min).
+    const raw: unknown = await c.req.json().catch(() => ({}));
+    const body: any = raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
     try {
       return c.json(
         await svc.lease(
@@ -114,7 +116,17 @@ export function mountProxyRoutes(app: Hono, deps: ProxyRouteDeps): void {
     }),
   );
 
-  app.get("/api/proxy/pools", (c) => c.json({ ok: true, pools: svc.pools().map((p) => svc.poolView(p)) }));
+  app.get("/api/proxy/pools", (c) => c.json({ ok: true, pools: orderPools(svc.pools()).map((p) => svc.poolView(p)) }));
+
+  /** Lease order: body {ids:[poolId or label, ...]} -> priorities 1..n in that order; unlisted pools follow in their current order. */
+  app.put("/api/proxy/pools/order", async (c) => {
+    const body: any = await c.req.json().catch(() => ({}));
+    if (!Array.isArray(body.ids) || !body.ids.every((x: unknown) => typeof x === "string")) return c.json({ ok: false, error: "ids: string[] required" }, 400);
+    const cfg = deps.getConfig();
+    cfg.proxyPools = reorderPools(cfg.proxyPools ?? [], body.ids);
+    deps.saveConfig(cfg);
+    return c.json({ ok: true, pools: orderPools(deps.getConfig().proxyPools ?? []).map((p) => svc.poolView(p)) });
+  });
 
   app.post("/api/proxy/pools", async (c) => {
     const body: any = await c.req.json().catch(() => ({}));
@@ -147,6 +159,7 @@ export function mountProxyRoutes(app: Hono, deps: ProxyRouteDeps): void {
         duplicates.push(p.id);
         continue;
       }
+      p.priority = nextPriority(list);
       if (typeof body.weight === "number" && body.weight >= 0) p.weight = body.weight;
       if (["residential", "mobile", "datacenter", "isp"].includes(body.type)) p.type = body.type;
       if (typeof body.sticky === "boolean") p.sticky = body.sticky;
@@ -172,7 +185,7 @@ export function mountProxyRoutes(app: Hono, deps: ProxyRouteDeps): void {
     const list = cfg.proxyPools ?? [];
     const idx = list.findIndex((p) => p.id === c.req.param("id"));
     if (idx < 0) return c.json({ ok: false, error: "unknown pool" }, 404);
-    const allowed = ["label", "type", "vendor", "protocol", "enabled", "weight", "countries", "userTemplate", "sidStyle", "sticky", "rotating", "maxStickyMinutes", "defaults", "vendorApiKey", "password", "host", "port", "passTemplate"];
+    const allowed = ["label", "type", "vendor", "protocol", "enabled", "weight", "countries", "userTemplate", "sidStyle", "sticky", "rotating", "maxStickyMinutes", "defaults", "vendorApiKey", "password", "host", "port", "passTemplate", "priority"];
     const patch = Object.fromEntries(Object.entries(body).filter(([k]) => allowed.includes(k)));
     if (patch.vendor && !VENDORS.some((v) => v.id === patch.vendor)) return c.json({ ok: false, error: `unknown vendor ${patch.vendor}` }, 400);
     for (const k of ["userTemplate", "passTemplate", "vendorApiKey", "label", "countries"]) if (patch[k] === null || patch[k] === "") delete (list[idx] as any)[k], delete patch[k];

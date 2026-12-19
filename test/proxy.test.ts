@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { buildPass, buildUser, detectVendor, getVendor, parseBaseUser, parseProxyLine, renderTemplate } from "../src/proxy/vendors.js";
-import { normalizePools, poolsFromLines, type ProxyPool } from "../src/proxy/config.js";
+import { nextPriority, normalizePools, orderPools, poolsFromLines, reorderPools, type ProxyPool } from "../src/proxy/config.js";
 import { ProxyStore } from "../src/proxy/store.js";
 import { ProxyService, ProxyError, type Prober } from "../src/proxy/service.js";
 import { startRelay } from "../src/proxy/relay.js";
@@ -102,53 +102,105 @@ function ipApi(ip: string, cc: string, extra: Record<string, unknown> = {}) {
   return { status: 200, headers: {}, body: JSON.stringify({ status: "success", query: ip, countryCode: cc.toUpperCase(), city: "X", isp: "Resi ISP", as: "AS1 Resi", proxy: false, hosting: false, ...extra }), bytesUp: 100, bytesDown: 400, ms: 50 };
 }
 
-test("sticky lease skips rotating-only pools; rotating lease can use them", async () => {
+test("lease {} works: US, sticky 30 min, first pool in order; country 'any' drops targeting", async () => {
+  const { pools } = poolsFromLines([LINES.serp, LINES.rain].join("\n"));
+  const seen: string[] = [];
+  const { svc } = makeService(pools, async (up) => {
+    seen.push(up.username);
+    return ipApi("198.51.100.7", "us");
+  });
+  const r = await svc.lease({});
+  assert.equal(r.vendor, "serpproxies-udp");
+  assert.equal(r.sticky, true);
+  assert.equal(r.minutes, 30);
+  assert.equal(r.priority, 1);
+  assert.equal(r.country, "us");
+  assert.match(String(r.proxyUrl), /^http:\/\/s2a_[0-9a-f]+:[^@]+@203\.0\.113\.9:7999$/);
+  assert.match(seen[0], /^SpBase_country-us_session-[a-z0-9]{10}_sesstime-30$/, "omitted country = us");
+  const any = await svc.lease({ country: "any" });
+  assert.equal(any.sticky, true);
+  assert.match(seen[1], /^SpBase_session-[a-z0-9]{10}_sesstime-30$/, "no country flag for 'any'");
+});
+
+test("strict priority order: rotating-only first pool serves sticky requests as sticky:false, every lease starts from the top", async () => {
   const { pools } = poolsFromLines([LINES.nyx, LINES.serp].join("\n"));
   const seen: string[] = [];
   const { svc } = makeService(pools, async (up) => {
     seen.push(up.username);
     return ipApi("198.51.100.1", "us");
   });
-  const sticky = await svc.lease({ country: "us", sticky: true });
-  assert.equal(sticky.vendor, "serpproxies-udp");
-  assert.equal(sticky.sticky, true);
-  assert.match(String(sticky.proxyUrl), /^http:\/\/s2a_[0-9a-f]+:[^@]+@203\.0\.113\.9:7999$/);
-  assert.match(seen[0], /^SpBase_country-us_session-[a-z0-9]{10}_sesstime-30$/);
+  for (let i = 0; i < 3; i++) {
+    const r = await svc.lease({ country: "us" });
+    assert.equal(r.vendor, "nyxon-budget");
+    assert.equal(r.sticky, false);
+    assert.equal(r.requestedSticky, true);
+    assert.match(String(r.stickyNote), /sticky:false/);
+  }
+  assert.deepEqual(seen, ["abc123base-country-us", "abc123base-country-us", "abc123base-country-us"]);
   const rot = await svc.lease({ country: "us", sticky: false });
   assert.equal(rot.vendor, "nyxon-budget");
-  assert.equal(rot.sticky, false);
-  assert.equal(seen[1], "abc123base-country-us");
+  assert.equal(rot.stickyNote, undefined);
 });
 
-test("sticky request with only rotating pools fails clearly", async () => {
-  const { pools } = poolsFromLines(LINES.nyx);
-  const { svc } = makeService(pools, async () => ipApi("198.51.100.1", "us"));
-  await assert.rejects(svc.lease({ country: "us" }), (e: unknown) => e instanceof ProxyError && e.code === "NO_POOL" && /sticky/.test(e.message));
+test("falls through to the next pool on country mismatch / proxy error, never reorders", async () => {
+  const { pools } = poolsFromLines([LINES.nyx, LINES.rain, LINES.serp].join("\n"));
+  const seen: string[] = [];
+  const { svc, store } = makeService(pools, async (up) => {
+    seen.push(up.username.split(/[-_]/)[0]);
+    if (up.username.startsWith("abc123base")) return ipApi("192.0.2.1", "ca"); // nyxon: wrong country
+    if (up.username.startsWith("rbase01")) throw Object.assign(new Error("upstream 407"), { code: "auth" }); // rain: proxy error
+    return ipApi("192.0.2.3", "us");
+  });
+  for (let k = 0; k < 2; k++) {
+    const r = await svc.lease({ country: "us" });
+    assert.equal(r.vendor, "serpproxies-udp");
+    assert.equal(r.priority, 3);
+    assert.equal(r.attempts, 3);
+    assert.deepEqual((r.failedAttempts as { vendor: string }[]).map((x) => x.vendor), ["nyxon-budget", "rainproxy"]);
+  }
+  assert.deepEqual(seen, ["abc123base", "rbase01", "SpBase", "abc123base", "rbase01", "SpBase"]);
+  assert.equal(store.checks().length, 6);
+  const st = svc.stats("pool");
+  assert.equal(st.pools[0].vendor, "nyxon-budget");
+  assert.equal(st.pools[0].priority, 1);
 });
 
-test("self-check retries with a new session on country mismatch / hosting, then succeeds", async () => {
-  const { pools } = poolsFromLines(LINES.rain);
-  const answers = [ipApi("192.0.2.1", "ca"), ipApi("192.0.2.2", "us", { hosting: true }), ipApi("192.0.2.3", "us")];
+test("IP-level failure (datacenter IP) retries a fresh session on the same pool before moving on", async () => {
+  const { pools } = poolsFromLines([LINES.rain, LINES.serp].join("\n"));
+  const answers = [ipApi("192.0.2.2", "us", { hosting: true }), ipApi("192.0.2.4", "us")];
   const sessions = new Set<string>();
   const { svc, store } = makeService(pools, async (up) => {
     sessions.add(up.username);
     return answers.shift()!;
   });
   const r = await svc.lease({ country: "us" });
-  assert.equal(r.exitIp, "192.0.2.3");
-  assert.equal(r.attempts, 3);
-  assert.equal(sessions.size, 3);
-  assert.equal(store.checks().length, 3);
+  assert.equal(r.vendor, "rainproxy");
+  assert.equal(r.exitIp, "192.0.2.4");
+  assert.equal(r.attempts, 2);
+  assert.equal(sessions.size, 2);
   const st = svc.stats("pool");
-  assert.equal(st.groups[0].checks, 3);
+  assert.equal(st.groups[0].checks, 2);
   assert.equal(st.groups[0].checkPass, 1);
-  assert.ok(st.groups[0].checkBytes >= 1500);
+  assert.ok(st.groups[0].checkBytes >= 1000);
+  assert.equal(store.checks().length, 2);
 });
 
-test("all attempts fail -> CHECK_FAILED with reasons", async () => {
-  const { pools } = poolsFromLines(LINES.rain);
+test("all pools fail -> CHECK_FAILED with reasons, one attempt per pool on country mismatch", async () => {
+  const { pools } = poolsFromLines([LINES.rain, LINES.serp].join("\n"));
   const { svc } = makeService(pools, async () => ipApi("192.0.2.9", "fr"));
-  await assert.rejects(svc.lease({ country: "us", maxAttempts: 2 }), (e: unknown) => e instanceof ProxyError && e.code === "CHECK_FAILED" && e.attempts.length === 2 && /country mismatch/.test(e.attempts[0].reason));
+  await assert.rejects(svc.lease({ country: "us" }), (e: unknown) => e instanceof ProxyError && e.code === "CHECK_FAILED" && e.attempts.length === 2 && /country mismatch/.test(e.attempts[0].reason) && e.attempts[1].vendor === "serpproxies-udp");
+  await assert.rejects(svc.lease({ country: "us", maxAttempts: 1 }), (e: unknown) => e instanceof ProxyError && e.attempts.length === 1);
+});
+
+test("priority: persisted order, new pools appended, reorder by id or label", () => {
+  const { pools } = poolsFromLines([LINES.lpA, LINES.lpB, LINES.serp].join("\n"));
+  assert.deepEqual(orderPools(pools).map((p) => p.vendor), ["loopway-private", "loopway-private", "serpproxies-udp"], "no priority = config order");
+  pools[2].label = "serp";
+  const re = reorderPools(pools, ["serp", pools[1].id]);
+  assert.deepEqual(re.map((p) => [p.id, p.priority]), [[pools[2].id, 1], [pools[1].id, 2], [pools[0].id, 3]]);
+  assert.equal(nextPriority(re), 4);
+  assert.equal(normalizePools(JSON.parse(JSON.stringify(re)))[0].priority, 1, "priority survives config round-trip");
+  assert.deepEqual(orderPools(normalizePools(JSON.parse(JSON.stringify(pools)))).map((p) => p.id), re.map((p) => p.id));
 });
 
 test("report ok=false marks IP bad (per domain) and kills the sticky lease", async () => {
@@ -165,9 +217,26 @@ test("report ok=false marks IP bad (per domain) and kills the sticky lease", asy
   const b = await svc.lease({ country: "us", target: "example.com", check: true });
   // target probe is also answered by the fake prober; it returns JSON with status 200 -> ok
   assert.equal(b.exitIp, "192.0.2.11");
+  assert.equal(b.attempts, 2, "same pool, fresh session after the bad-listed IP");
   const st = svc.stats("vendor");
   assert.equal(st.groups[0].reports, 1);
   assert.equal(st.groups[0].reportFailRate, 1);
+});
+
+test("a lease after report never gets the reported IP back, with or without target", async () => {
+  const { pools } = poolsFromLines(LINES.rain);
+  const ips = ["192.0.2.50", "192.0.2.50", "192.0.2.51"];
+  const { svc } = makeService(pools, async () => ipApi(ips.shift() ?? "192.0.2.99", "us"));
+  const a = await svc.lease({ country: "us" });
+  assert.equal(svc.report(String(a.leaseId), { ok: false, reason: "403", target: "shop.example" }).status, "dead");
+  const b = await svc.lease({ country: "us" });
+  assert.equal(b.exitIp, "192.0.2.51");
+  assert.equal((b.failedAttempts as { reason: string }[])[0].reason, "exit IP on bad list");
+  // rotating leases are ended by a failure report too
+  const { pools: nx } = poolsFromLines(LINES.nyx);
+  const r2 = makeService(nx, async () => ipApi("192.0.2.60", "us"));
+  const rot = await r2.svc.lease({ sticky: false });
+  assert.equal(r2.svc.report(String(rot.leaseId), { ok: false }).status, "dead");
 });
 
 test("quota: remaining = baseline - counted bytes; exhausted pools are skipped", async () => {
@@ -255,7 +324,7 @@ test("relay: HTTP CONNECT and SOCKS5 with lease creds, bytes counted, bad creds 
   const relay = await startRelay(svc, { host: "127.0.0.1", port: 0 });
   const relayPort = (relay.server.address() as net.AddressInfo).port;
   try {
-    const lease = await svc.lease({ check: false });
+    const lease = await svc.lease({ check: false, country: "any" }); // generic pool has no country targeting
     const user = String(lease.username);
     const pass = String(lease.password);
 
@@ -301,7 +370,7 @@ test("relay: HTTP CONNECT and SOCKS5 with lease creds, bytes counted, bad creds 
     // strict-session-unavailable from upstream -> 502 and lease dead
     const deadPool: ProxyPool = { ...pool, id: "px_dead", baseUser: "dead" };
     svc.pools().push(deadPool);
-    const dl = await svc.lease({ check: false, pool: "px_dead" });
+    const dl = await svc.lease({ check: false, pool: "px_dead", country: "any" });
     const s4 = net.connect(relayPort, "127.0.0.1");
     await new Promise((r) => s4.once("connect", r));
     const r4 = await sendRecv(s4, `CONNECT 127.0.0.1:${echoPort} HTTP/1.1\r\nProxy-Authorization: Basic ${Buffer.from(`${dl.username}:${dl.password}`).toString("base64")}\r\n\r\n`, (b) => b.includes("\r\n\r\n"));
@@ -415,16 +484,16 @@ test("detectProtocol tells SOCKS5 from HTTP CONNECT", async () => {
   }
 });
 
-test("lease type filter: mobile pools only when asked", async () => {
-  const { pools } = poolsFromLines(["gate.kookeey.info:1000:1-u:pw-global-1", "mobile.kookeey.info:1086:1-u:pw-global-1"].join("\n"));
+test("mobile pool is just a position in the order: used only when the pools above fail; type is an optional filter", async () => {
+  const { pools } = poolsFromLines(["gate.kookeey.info:1000:1-u:pw-global-1", "mobile.kookeey.info:1086:1-m:pw-global-1"].join("\n"));
   assert.notEqual(pools[0].id, pools[1].id);
-  const users: string[] = [];
-  const { svc } = makeService(pools, async (up) => {
-    users.push(up.password);
-    return ipApi("192.0.2.40", "us");
-  });
+  let resiCountry = "us";
+  const { svc } = makeService(pools, async (up) => (up.username === "1-u" ? ipApi("192.0.2.40", resiCountry) : ipApi("192.0.2.41", "us")));
   for (let i = 0; i < 3; i++) assert.equal((await svc.lease({ country: "us" })).poolType, "residential");
-  const m = await svc.lease({ country: "us", type: "mobile" });
+  resiCountry = "mx";
+  const m = await svc.lease({ country: "us" });
   assert.equal(m.poolType, "mobile");
-  assert.match(users[0], /^pw-us-\d{8}$/);
+  assert.equal(m.priority, 2);
+  resiCountry = "us";
+  assert.equal((await svc.lease({ country: "us", type: "mobile" })).poolType, "mobile");
 });

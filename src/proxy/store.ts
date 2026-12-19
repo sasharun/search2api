@@ -197,6 +197,14 @@ export class ProxyStore {
     return false;
   }
 
+  /** Bad for any scope (global or any domain): used when a lease names no target, so a reported IP is never handed out again. */
+  isBadAny(ip: string): boolean {
+    const now = Date.now();
+    const suffix = `|${ip}`;
+    for (const [k, v] of Object.entries(this.state.badIps)) if (k.endsWith(suffix) && v.until > now) return true;
+    return false;
+  }
+
   badIpCount(): number {
     const now = Date.now();
     return Object.values(this.state.badIps).filter((v) => v.until > now).length;
