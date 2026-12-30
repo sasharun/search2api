@@ -278,6 +278,7 @@ async function main(): Promise<void> {
   };
 
   const token = args.token ?? process.env.SEARCH2API_TOKEN ?? process.env.SEARCH_ROTATION_TOKEN ?? cfg.settings.token;
+  const clientToken = process.env.SEARCH2API_CLIENT_TOKEN;
   const host = args.host ?? "127.0.0.1";
   const dashboardEnabled = !args["no-dashboard"];
   const loopback = ["127.0.0.1", "localhost", "::1"].includes(host);
@@ -311,7 +312,7 @@ async function main(): Promise<void> {
   ];
   const dashboardUrl = (): string | null => (dashboardEnabled ? `${origin}/` : null);
   const app = new Hono();
-  const security = mountSecurity(app, { token, origin, additionalOrigins, dashboardEnabled });
+  const security = mountSecurity(app, { token, clientToken, origin, additionalOrigins, dashboardEnabled });
   const mcpDeps = {
     router,
     status,
@@ -320,6 +321,7 @@ async function main(): Promise<void> {
     getConfig,
     saveConfig,
     proxy,
+    tools: process.env.SEARCH2API_MCP_TOOLS?.split(",").map((name) => name.trim()).filter(Boolean),
     openDashboard: () => {
       if (dashboardEnabled) openBrowser(security.browserUrl());
     },

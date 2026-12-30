@@ -1,0 +1,9 @@
+*
+!package.json
+!pnpm-lock.yaml
+!tsconfig.json
+!src
+!static
+!locales
+!scripts/localize.mjs
+!docs/assets/brand

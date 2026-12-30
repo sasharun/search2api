@@ -7,7 +7,7 @@ import { buildMcpServer, type McpDeps } from "./server.js";
  * Pro Request wird eine frische Transport-/Server-Instanz erzeugt
  * (dokumentiertes Stateless-Pattern des SDK).
  */
-export function mountMcpHttp(app: Hono, deps: McpDeps, security?: { allowedHosts: string[]; allowedOrigins: string[] }): void {
+export function mountMcpHttp(app: Hono, deps: McpDeps, security?: { allowedHosts: string[]; allowedOrigins: string[]; isClient?(request: Request): boolean }): void {
   app.all("/mcp", async (c) => {
     // Stateless-Modus: es gibt keinen langlebigen SSE-Kanal. Ein GET mit
     // Accept: text/event-stream würde vom Client als reconnectabler Stream
@@ -19,7 +19,7 @@ export function mountMcpHttp(app: Hono, deps: McpDeps, security?: { allowedHosts
         { allow: "POST" },
       );
     }
-    const server = buildMcpServer({ ...deps, requestSignal: c.req.raw.signal });
+    const server = buildMcpServer({ ...deps, requestSignal: c.req.raw.signal, clientOnly: security?.isClient?.(c.req.raw) });
     const transport = new WebStandardStreamableHTTPServerTransport({
       sessionIdGenerator: undefined,
       enableJsonResponse: true,

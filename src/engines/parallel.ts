@@ -3,14 +3,18 @@ import { optionalCap as cap, HttpError, httpJson, NeedsKeyError, resolveActiveEn
 import { withHostedMcp } from "./hosted-mcp.js";
 
 const SIGNUP = "https://platform.parallel.ai";
-const DEFAULT_BASE = "https://api.parallel.ai/v1";
+/** Same variable as the official SDKs, e.g. https://eu.parallel.ai for processing in the EU. */
+const REGION_BASE = process.env.PARALLEL_BASE_URL?.trim();
 
 function baseUrl(custom?: string): string {
-  return (custom?.trim() || DEFAULT_BASE).replace(/\/+$/, "");
+  const base = custom?.trim() || REGION_BASE || "https://api.parallel.ai";
+  return `${base.replace(/\/+$/, "").replace(/\/v1$/, "")}/v1`;
 }
 
 async function search(input: SearchInput, ctx: EngineContext): Promise<SearchOutcome> {
   const hasKeys = resolveActiveEntries("parallel", ctx).length > 0;
+  // The keyless MCP server runs only in the US; a configured region must not be bypassed silently.
+  if (!hasKeys && REGION_BASE) throw new NeedsKeyError("parallel", SIGNUP);
   const j = !hasKeys
     ? await withHostedMcp("https://search.parallel.ai/mcp", ctx, 25_000, async (client, signal) => {
         const result = await client.callTool(
@@ -123,14 +127,14 @@ export const PARALLEL: EngineAdapter = {
     label: "Parallel",
     homepage: "https://parallel.ai",
     signupUrl: SIGNUP,
-    keyless: "ip",
-    keylessCapabilities: ["search"],
+    keyless: REGION_BASE ? "no" : "ip",
+    keylessCapabilities: REGION_BASE ? [] : ["search"],
     capabilities: ["search", "fetch"],
     monthlyFree: 5000,
     quota: { period: "month", unit: "requests", limit: 5000, estimated: true },
     quotaEndpoint: false,
     extraFields: [{ key: "proxyUrl", label: "默认出口代理 (可选)" }],
-    notes: "支持 Search（留空 Key 走免 Key MCP，填 Key 走直连 API）与 Fetch（需 Key），支持多 Key 轮换与代理。",
+    notes: REGION_BASE ? `通过 ${REGION_BASE} 提供 Search 与 Fetch（需 Key）。` : "支持 Search（留空 Key 走免 Key MCP，填 Key 走直连 API）与 Fetch（需 Key），支持多 Key 轮换与代理。",
     defaultEnabled: false,
   },
   search,

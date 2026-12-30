@@ -4,6 +4,8 @@ import { bodyLimit } from 'hono/body-limit';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 export interface SecurityOptions {
     token: string;
+    /** Bearer token for searching only: MCP and the search API, no dashboard, settings or proxies. */
+    clientToken?: string;
     origin: string;
     additionalOrigins?: string[];
     dashboardEnabled?: boolean;
@@ -12,6 +14,7 @@ const COOKIE = 'sr_session';
 const SESSION_MS = 12 * 60 * 60 * 1000; // without "remember me": browser-session cookie, 12h hard cap
 const REMEMBER_MS = 30 * 24 * 60 * 60 * 1000; // "remember me": 30 days, renewed while in use
 const publicFiles = new Set(['/app.js', '/i18n.js', '/style.css', '/research-data.json']);
+const clientPaths = new Set(['/mcp', '/api/v1/search', '/api/v1/fetch', '/api/v1/serp', '/api/v1/maps', '/api/v1/ai', '/api/v1/email/verify', '/api/v1/browse']);
 function equal(a: string, b: string): boolean {
     const left = Buffer.from(a), right = Buffer.from(b);
     return left.length === right.length && timingSafeEqual(left, right);
@@ -36,6 +39,8 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
         const payload = `${exp}.${remember ? 1 : 0}.${randomBytes(12).toString('base64url')}`;
         setCookie(c, COOKIE, `${payload}.${sign(payload)}`, { httpOnly: true, sameSite: 'Strict', secure: new URL(options.origin).protocol === 'https:', path: '/', ...(remember ? { maxAge: REMEMBER_MS / 1000 } : {}) });
     };
+    const bearerOf = (authorization: string | null | undefined) => authorization?.match(/^Bearer\s+(.+)$/i)?.[1] ?? '';
+    const isClientToken = (bearer: string) => !!options.clientToken && !equal(bearer, options.token) && equal(bearer, options.clientToken);
     const failures: number[] = [];
     const prune = (map: Map<string, number>) => { for (const [key, expiry] of map)
         if (expiry <= Date.now())
@@ -63,13 +68,13 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
     app.use('*', bodyLimit({ maxSize: 64 * 1024, onError: c => c.json({ error: '请求过大（最大 64 KiB）' }, 413) }));
     app.use('*', async (c, next) => {
         const pathname = c.req.path;
-        if (options.dashboardEnabled === false && !['/mcp', '/healthz', '/api/v1/search', '/api/v1/fetch', '/api/v1/serp', '/api/v1/maps', '/api/v1/ai', '/api/v1/email/verify', '/api/v1/browse'].includes(pathname) && !pathname.startsWith('/api/v1/proxy/'))
+        if (options.dashboardEnabled === false && pathname !== '/healthz' && !clientPaths.has(pathname) && !pathname.startsWith('/api/v1/proxy/'))
             return c.notFound();
         if (pathname === '/login' || pathname === '/healthz' || pathname.startsWith('/engine-logos/') || publicFiles.has(pathname))
             return next();
         let bearerOk = !options.token;
         if (options.token) {
-            const bearer = c.req.header('authorization')?.match(/^Bearer\s+(.+)$/i)?.[1] ?? '';
+            const bearer = bearerOf(c.req.header('authorization'));
             bearerOk = equal(bearer, options.token);
             // MCP remains bearer-only; browser sessions authorize dashboard APIs.
             const sess = pathname !== '/mcp' ? readSession(getCookie(c, COOKIE)) : null;
@@ -77,7 +82,8 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
             // sliding renewal for "remember me": refresh once less than half of the 30 days is left
             if (sess?.remember && sess.exp - Date.now() < REMEMBER_MS / 2)
                 issue(c, true);
-            if (!equal(bearer, options.token) && !validSession) {
+            const clientOk = clientPaths.has(pathname) && isClientToken(bearer);
+            if (!bearerOk && !clientOk && !validSession) {
                 if (pathname === '/')
                     return c.redirect('/login', 303);
                 return c.json({ error: '需要登录', login: '/login' }, 401);
@@ -131,6 +137,7 @@ export function mountSecurity(app: Hono, options: SecurityOptions) {
     });
     return {
         allowedHosts, allowedOrigins: origins,
+        isClient: (request: Request) => isClientToken(bearerOf(request.headers.get('authorization'))),
         browserUrl: () => {
             if (!options.token)
                 return options.origin + '/';
